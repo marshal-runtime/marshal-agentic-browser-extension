@@ -3,7 +3,7 @@
  * process; an idle one is closed after IDLE_MS. Screenshots are written to files and returned by path, never inlined.
  */
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { AppService, defaultPackageRoot, type AppServiceDeps } from './app/service.js';
@@ -112,7 +112,8 @@ export class BrowserService {
       ...(configuration.ffmpegPath ? { ffmpegPath: configuration.ffmpegPath } : {}),
     });
     this.live = new LiveTools({
-      invoke: async (name, args) => (await this.invoke(name, args)).output as Record<string, unknown>,
+      invoke: async (name, args) =>
+        (await this.invoke(name, args)).output as Record<string, unknown>,
       markText: async (id, text) => {
         const session = this.sessions.get(id);
         if (!session || session.tab.isClosed) return { found: false };
@@ -195,7 +196,14 @@ export class BrowserService {
       if (this.lifecycle.handles(name))
         return { output: await this.lifecycle.invoke(name, args, context) };
       const forApp = args['on'] === 'app' || this.apps.owns(args['sessionId']);
-      if (forApp && name !== 'browser.status' && name !== 'browser.chrome.install')
+      // browser.live.tool drives app sessions itself, through browser.session.* (which route to the app backend).
+      if (
+        forApp &&
+        name !== 'browser.status' &&
+        name !== 'browser.chrome.install' &&
+        name !== 'browser.live.tool' &&
+        name !== 'browser.live.tools'
+      )
         return { output: await this.invokeApp(name, args, decider) };
       switch (name) {
         case 'browser.status':
@@ -205,10 +213,13 @@ export class BrowserService {
         case 'browser.live.tool':
           return {
             output: await this.live.run(
-              String(args['sessionId'] ?? ''),
+              typeof args['sessionId'] === 'string' ? args['sessionId'] : '',
               (args['kind'] === 'app' ? 'app' : 'browser') as LiveKind,
-              String(args['name'] ?? ''),
-              (args['args'] && typeof args['args'] === 'object' ? args['args'] : {}) as Record<string, unknown>,
+              typeof args['name'] === 'string' ? args['name'] : '',
+              (args['args'] && typeof args['args'] === 'object' ? args['args'] : {}) as Record<
+                string,
+                unknown
+              >,
             ),
           };
         case 'browser.chrome.install':

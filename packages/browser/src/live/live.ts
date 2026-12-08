@@ -46,76 +46,131 @@ const INSTRUCTIONS = [
   'Speak the language the person speaks to you, never the language of the page. Until they speak, use English.',
 ].join('\n');
 
-const STR = (description: string, extra: Record<string, unknown> = {}) => ({ type: 'STRING', description, ...extra });
+const STR = (
+  description: string,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> => ({ type: 'STRING', description, ...extra });
 const REF = STR('The element ref from the latest page, e.g. e12.');
 
 export const LIVE_TOOLS = [
   { name: 'look', description: 'The page as it stands now (address, elements with refs, text).' },
-  { name: 'click', description: 'Click an element.', parameters: { type: 'OBJECT', properties: { ref: REF }, required: ['ref'] } },
+  {
+    name: 'click',
+    description: 'Click an element.',
+    parameters: { type: 'OBJECT', properties: { ref: REF }, required: ['ref'] },
+  },
   {
     name: 'type',
-    description: 'Type text into a field (replaces what is there). enter:true presses Enter after it.',
+    description:
+      'Type text into a field (replaces what is there). enter:true presses Enter after it.',
     parameters: {
       type: 'OBJECT',
-      properties: { ref: REF, text: STR('What to type.'), enter: { type: 'BOOLEAN', description: 'Press Enter after typing.' } },
+      properties: {
+        ref: REF,
+        text: STR('What to type.'),
+        enter: { type: 'BOOLEAN', description: 'Press Enter after typing.' },
+      },
       required: ['ref', 'text'],
     },
   },
   {
     name: 'press',
     description: 'Press a named key on the focused element.',
-    parameters: { type: 'OBJECT', properties: { key: STR('The key.', { enum: [...PRESS_KEYS] }) }, required: ['key'] },
+    parameters: {
+      type: 'OBJECT',
+      properties: { key: STR('The key.', { enum: [...PRESS_KEYS] }) },
+      required: ['key'],
+    },
   },
   {
     name: 'scroll',
     description: 'Scroll the page one screen.',
-    parameters: { type: 'OBJECT', properties: { direction: STR('Which way.', { enum: ['down', 'up'] }) }, required: ['direction'] },
+    parameters: {
+      type: 'OBJECT',
+      properties: { direction: STR('Which way.', { enum: ['down', 'up'] }) },
+      required: ['direction'],
+    },
   },
   {
     name: 'go_to',
     description: 'Open a web address (http or https).',
-    parameters: { type: 'OBJECT', properties: { url: STR('The full address.') }, required: ['url'] },
+    parameters: {
+      type: 'OBJECT',
+      properties: { url: STR('The full address.') },
+      required: ['url'],
+    },
   },
   { name: 'back', description: 'Go back one page.' },
   {
     name: 'select_text',
     description:
       'Find text on the page, scroll to it, select it (like dragging the cursor over it) and mark it in yellow so the person sees it. Use the exact words as they appear on the page.',
-    parameters: { type: 'OBJECT', properties: { text: STR('The exact text to find, a few words to a few sentences.') }, required: ['text'] },
+    parameters: {
+      type: 'OBJECT',
+      properties: { text: STR('The exact text to find, a few words to a few sentences.') },
+      required: ['text'],
+    },
   },
   {
     name: 'copy',
-    description: "Put text on the person's clipboard (they can paste it anywhere). Pass the exact text, usually words you read on the page.",
-    parameters: { type: 'OBJECT', properties: { text: STR('The text to copy.') }, required: ['text'] },
+    description:
+      "Put text on the person's clipboard (they can paste it anywhere). Pass the exact text, usually words you read on the page.",
+    parameters: {
+      type: 'OBJECT',
+      properties: { text: STR('The text to copy.') },
+      required: ['text'],
+    },
   },
   {
     name: 'history',
-    description: "Search the person's Chrome history (pages they visited) by words in the title or address. Newest first.",
+    description:
+      "Search the person's Chrome history (pages they visited) by words in the title or address. Newest first.",
     parameters: {
       type: 'OBJECT',
-      properties: { query: STR('Words to look for, e.g. "shopify orders".'), days: { type: 'NUMBER', description: 'How many days back (default 30).' } },
+      properties: {
+        query: STR('Words to look for, e.g. "shopify orders".'),
+        days: { type: 'NUMBER', description: 'How many days back (default 30).' },
+      },
       required: ['query'],
     },
   },
 ];
 
 const APP_TOOL_NAMES = new Set(['look', 'click', 'type', 'scroll', 'copy']);
-export const LIVE_APP_TOOLS = LIVE_TOOLS.filter((tool) => APP_TOOL_NAMES.has(tool.name)).map((tool) =>
-  tool.name === 'look' ? { ...tool, description: 'The app window as it stands now (controls with refs, text).' } : tool,
+export const LIVE_APP_TOOLS = LIVE_TOOLS.filter((tool) => APP_TOOL_NAMES.has(tool.name)).map(
+  (tool) =>
+    tool.name === 'look'
+      ? { ...tool, description: 'The app window as it stands now (controls with refs, text).' }
+      : tool,
 );
 
 export type Kind = 'browser' | 'app';
 
+/** A tool argument or snapshot field as text: strings as they are, other values as JSON, missing as ''. */
+function asText(value: unknown, fallback = ''): string {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return JSON.stringify(value);
+}
+
 /** The page as the model reads it: short, refs first. */
 export function pageText(snap: Record<string, unknown>): string {
-  const elements = Array.isArray(snap['elements']) ? (snap['elements'] as Record<string, unknown>[]) : [];
+  const elements = Array.isArray(snap['elements'])
+    ? (snap['elements'] as Record<string, unknown>[])
+    : [];
   const lines = elements
     .slice(0, ELEMENTS_MAX)
-    .map((element) => `${String(element['ref'])} ${String(element['kind'])} ${String(element['description'] ?? '')}`.slice(0, 160));
-  const text = String(snap['text'] ?? '').replace(/\s+\n/g, '\n').slice(0, PAGE_TEXT_MAX);
+    .map((element) =>
+      `${String(element['ref'])} ${String(element['kind'])} ${asText(element['description'])}`.slice(
+        0,
+        160,
+      ),
+    );
+  const text = asText(snap['text']).replace(/\s+\n/g, '\n').slice(0, PAGE_TEXT_MAX);
   return [
-    `URL: ${String(snap['url'] ?? '')}`,
-    `TITLE: ${String(snap['title'] ?? '')}`,
+    `URL: ${asText(snap['url'])}`,
+    `TITLE: ${asText(snap['title'])}`,
     `ELEMENTS (${String(elements.length)}${elements.length > ELEMENTS_MAX ? ', first ' + String(ELEMENTS_MAX) : ''}):`,
     ...lines,
     snap['canScrollDown'] === true ? '(more below: scroll down)' : '',
@@ -124,23 +179,33 @@ export function pageText(snap: Record<string, unknown>): string {
   ].join('\n');
 }
 
-function actionOf(name: string, args: Record<string, unknown>, kind: Kind): Record<string, unknown>[] | null {
-  const ref = String(args['ref'] ?? '');
+function actionOf(
+  name: string,
+  args: Record<string, unknown>,
+  kind: Kind,
+): Record<string, unknown>[] | null {
+  const ref = asText(args['ref']);
   switch (name) {
     case 'click':
       return [{ kind: 'click', ref }];
     case 'type':
       return [
-        { kind: 'type', ref, text: String(args['text'] ?? '') },
+        { kind: 'type', ref, text: asText(args['text']) },
         // An app has no key presses through Accessibility: Enter is the field's confirm action.
-        ...(args['enter'] === true ? [kind === 'app' ? { kind: 'submit', ref } : { kind: 'press', key: 'Enter', modifiers: [] }] : []),
+        ...(args['enter'] === true
+          ? [
+              kind === 'app'
+                ? { kind: 'submit', ref }
+                : { kind: 'press', key: 'Enter', modifiers: [] },
+            ]
+          : []),
       ];
     case 'press':
-      return [{ kind: 'press', key: String(args['key'] ?? ''), modifiers: [] }];
+      return [{ kind: 'press', key: asText(args['key']), modifiers: [] }];
     case 'scroll':
       return [{ kind: 'scroll', direction: args['direction'] === 'up' ? 'up' : 'down' }];
     case 'go_to':
-      return [{ kind: 'navigate', url: String(args['url'] ?? '') }];
+      return [{ kind: 'navigate', url: asText(args['url']) }];
     case 'back':
       return [{ kind: 'back' }];
     default:
@@ -148,25 +213,51 @@ function actionOf(name: string, args: Record<string, unknown>, kind: Kind): Reco
   }
 }
 
-
 /** Runs Live's page tools on one session of this extension, and logs each call (locally) so a failed call can be read back. */
 export class LiveTools {
   constructor(
     private readonly host: LiveToolHost,
-    private readonly logFile: string = path.join(os.homedir(), '.marshal', 'browser', 'live-tools.jsonl'),
+    private readonly logFile: string = path.join(
+      os.homedir(),
+      '.marshal',
+      'browser',
+      'live-tools.jsonl',
+    ),
   ) {}
 
   spec(kind: Kind): Record<string, unknown> {
-    return { ok: true, kind, instructions: kind === 'app' ? APP_INSTRUCTIONS : INSTRUCTIONS, tools: kind === 'app' ? LIVE_APP_TOOLS : LIVE_TOOLS };
+    return {
+      ok: true,
+      kind,
+      instructions: kind === 'app' ? APP_INSTRUCTIONS : INSTRUCTIONS,
+      tools: kind === 'app' ? LIVE_APP_TOOLS : LIVE_TOOLS,
+    };
   }
 
-  async run(sessionId: string, kind: Kind, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async run(
+    sessionId: string,
+    kind: Kind,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
     const started = Date.now();
-    const result: Record<string, unknown> = await this.runTool(sessionId, kind, name, args).catch((error: unknown) => ({
-      ok: false,
-      error: error instanceof Error ? error.message : String(error),
-    }));
-    this.log({ at: new Date().toISOString(), sessionId, kind, name, args, ok: result['ok'] !== false, ms: Date.now() - started, error: result['error'], found: Array.isArray(result['pages']) ? result['pages'].length : undefined });
+    const result: Record<string, unknown> = await this.runTool(sessionId, kind, name, args).catch(
+      (error: unknown) => ({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    this.log({
+      at: new Date().toISOString(),
+      sessionId,
+      kind,
+      name,
+      args,
+      ok: result['ok'] !== false,
+      ms: Date.now() - started,
+      error: result['error'],
+      found: Array.isArray(result['pages']) ? result['pages'].length : undefined,
+    });
     return { ...result, ms: Date.now() - started };
   }
 
@@ -179,10 +270,15 @@ export class LiveTools {
     }
   }
 
-  private async runTool(sessionId: string, kind: Kind, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    if (name === 'copy') return copyToClipboard(String(args['text'] ?? ''));
-    if (name === 'select_text') return this.selectText(sessionId, String(args['text'] ?? ''));
-    if (name === 'history') return searchHistory(String(args['query'] ?? ''), Number(args['days'] ?? 30));
+  private async runTool(
+    sessionId: string,
+    kind: Kind,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (name === 'copy') return copyToClipboard(asText(args['text']));
+    if (name === 'select_text') return this.selectText(sessionId, asText(args['text']));
+    if (name === 'history') return searchHistory(asText(args['query']), Number(args['days'] ?? 30));
     if (name !== 'look') {
       const actions = actionOf(name, args, kind);
       if (!actions) return { ok: false, error: `no tool ${name}` };
@@ -192,22 +288,26 @@ export class LiveTools {
           const snap = await this.host.invoke('browser.session.snapshot', { sessionId });
           return {
             ok: false,
-            error: String(outcome['error'] ?? 'the action failed'),
-            next: 'The page below is fresh: if your ref was gone, retry once with a ref from it.',
+            error: asText(outcome['error'], 'the action failed'),
+            next: 'This did not happen. If your ref was gone, retry once with a ref from the fresh page below; otherwise try another way or tell the person it did not work.',
             page: pageText(snap),
           };
         }
       }
     }
     const snap = await this.host.invoke('browser.session.snapshot', { sessionId });
-    if (snap['ok'] !== true) return { ok: false, error: String(snap['error'] ?? 'no page') };
+    if (snap['ok'] !== true) return { ok: false, error: asText(snap['error'], 'no page') };
     return { ok: true, page: pageText(snap) };
   }
 
   private async selectText(sessionId: string, text: string): Promise<Record<string, unknown>> {
     if (!text.trim()) return { ok: false, error: 'no text' };
     const marked = await this.host.markText(sessionId, text);
-    if (!marked.found) return { ok: false, error: 'text not found on the page; use the exact words from the latest page' };
+    if (!marked.found)
+      return {
+        ok: false,
+        error: 'text not found on the page; use the exact words from the latest page',
+      };
     return { ok: true, selected: marked.selected ?? text };
   }
 }
@@ -216,7 +316,11 @@ export class LiveTools {
 function copyToClipboard(text: string): Promise<Record<string, unknown>> {
   if (!text) return Promise.resolve({ ok: false, error: 'no text' });
   return new Promise((resolve) => {
-    const child = execFile('pbcopy', [], (error) => resolve(error ? { ok: false, error: 'clipboard unavailable' } : { ok: true, copied: text.length }));
+    const child = execFile('pbcopy', [], (error) => {
+      resolve(
+        error ? { ok: false, error: 'clipboard unavailable' } : { ok: true, copied: text.length },
+      );
+    });
     child.stdin?.end(text);
   });
 }
@@ -250,7 +354,15 @@ async function queryHistory(file: string, where: string, after: number): Promise
     if (fs.existsSync(file + '-journal')) fs.copyFileSync(file + '-journal', copy + '-journal');
     const sql = `SELECT url, title, visit_count AS visits, last_visit_time AS lastVisit, datetime(last_visit_time/1000000-11644473600,'unixepoch','localtime') AS last FROM urls WHERE last_visit_time > ${String(after)} AND ${where} ORDER BY last_visit_time DESC LIMIT 20;`;
     const stdout = await new Promise<string>((resolve, reject) =>
-      execFile('sqlite3', ['-json', copy, sql], { timeout: 10_000, maxBuffer: 4_000_000 }, (error, out) => (error ? reject(error) : resolve(out))),
+      execFile(
+        'sqlite3',
+        ['-json', copy, sql],
+        { timeout: 10_000, maxBuffer: 4_000_000 },
+        (error, out) => {
+          if (error) reject(new Error(error.message));
+          else resolve(out);
+        },
+      ),
     );
     return stdout.trim() ? (JSON.parse(stdout) as Visit[]) : [];
   } finally {
@@ -266,10 +378,16 @@ export async function searchHistory(query: string, days: number): Promise<Record
   // Chrome stores microseconds since 1601-01-01.
   const window = Math.max(1, Math.min(days || 30, 3650));
   const since = (Date.now() + 11_644_473_600_000 - window * 86_400_000) * 1000;
-  const quote = (word: string) => `'%${word.replace(/'/g, "''").replace(/[%_]/g, '')}%'`;
-  const where = words.map((word) => `(title LIKE ${quote(word)} OR url LIKE ${quote(word)})`).join(' AND ');
-  const search = async (after: number) => {
-    const all = (await Promise.all(files.map((file) => queryHistory(file, where, after).catch(() => [] as Visit[])))).flat();
+  const quote = (word: string): string => `'%${word.replace(/'/g, "''").replace(/[%_]/g, '')}%'`;
+  const where = words
+    .map((word) => `(title LIKE ${quote(word)} OR url LIKE ${quote(word)})`)
+    .join(' AND ');
+  const search = async (after: number): Promise<Visit[]> => {
+    const all = (
+      await Promise.all(
+        files.map((file) => queryHistory(file, where, after).catch(() => [] as Visit[])),
+      )
+    ).flat();
     const byUrl = new Map<string, Visit>();
     for (const visit of all) {
       const seen = byUrl.get(visit.url);
@@ -282,14 +400,24 @@ export async function searchHistory(query: string, days: number): Promise<Record
     let note = `${String(pages.length)} pages visited in the last ${String(window)} days, newest first`;
     if (pages.length === 0) {
       pages = await search(0);
-      note = pages.length ? 'nothing in that window; these are older visits' : 'no visit matches these words: say so and suggest other words';
+      note = pages.length
+        ? 'nothing in that window; these are older visits'
+        : 'no visit matches these words: say so and suggest other words';
     }
     return {
       ok: true,
       note,
-      pages: pages.map((page) => ({ url: String(page.url).slice(0, 300), title: page.title, visits: page.visits, last: page.last })),
+      pages: pages.map((page) => ({
+        url: String(page.url).slice(0, 300),
+        title: page.title,
+        visits: page.visits,
+        last: page.last,
+      })),
     };
   } catch (error) {
-    return { ok: false, error: `history unreadable: ${error instanceof Error ? error.message.slice(0, 120) : String(error)}` };
+    return {
+      ok: false,
+      error: `history unreadable: ${error instanceof Error ? error.message.slice(0, 120) : String(error)}`,
+    };
   }
 }
