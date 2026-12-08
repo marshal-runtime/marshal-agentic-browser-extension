@@ -327,6 +327,8 @@ const VERBS: Readonly<Record<string, { readonly method: string; readonly timeout
   'browserbridge.key': { method: 'key' },
   'browserbridge.scroll': { method: 'scroll' },
   'browserbridge.wait': { method: 'wait', timeoutMs: 65_000 },
+  // browser.live's text marker only: UserTab.markText sends the fixed script of src/page/mark-text.ts, never caller code.
+  'browserbridge.markText': { method: 'evaluate' },
 };
 
 /**

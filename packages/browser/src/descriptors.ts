@@ -632,6 +632,7 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
       'Prototype. Opens a managed Chrome tab and a call page (in the person\'s Chrome) where Gemini Live hears the person and drives the tab in real time through look/click/type/press/scroll/go_to/back. The token is minted through Zyg\'s LiteLLM; returns the call page url and sessionId.',
     inputSchema: object({
       startUrl: { type: 'string' },
+      on: { enum: ['user', 'managed'], description: "user (default): the person's own Chrome through its Marley extension; managed: a Chrome this extension starts. Falls back to managed when their Chrome is not connected." },
       profile: { enum: ['agent', 'visitor'] },
       model: { type: 'string' },
       voice: { type: 'string' },
@@ -643,6 +644,8 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
       sessionId: { type: 'string' },
       model: { type: 'string' },
       voice: { type: 'string' },
+      backend: { type: 'string' },
+      fallback: { type: 'string' },
     }),
   },
   {

@@ -7,6 +7,7 @@
  * value the bridge masked) is never typed into or clicked, even by a direct `browser.session.act`; the bridge's own
  * local `type` verb does not refuse those.
  */
+import { markTextScript, type MarkTextResult } from '../page/mark-text.js';
 import { readFile, unlink } from 'node:fs/promises';
 import { isSecret } from '../engine/guards.js';
 import type {
@@ -280,6 +281,15 @@ export class UserTab implements Target {
       opts,
       onFrame,
     );
+  }
+
+  /** Selects and marks text on the page with the fixed script of mark-text.ts (browser.live's select_text). */
+  async markText(text: string): Promise<MarkTextResult> {
+    const answer = await this.call<{ value?: MarkTextResult | null }>('browserbridge.markText', {
+      tabId: this.tabId,
+      expression: markTextScript(text),
+    });
+    return answer.value ?? { found: false };
   }
 
   async close(): Promise<void> {

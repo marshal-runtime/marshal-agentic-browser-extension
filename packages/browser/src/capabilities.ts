@@ -20,6 +20,7 @@ import type {
 import { DecideError, type Decider } from './engine/decider.js';
 import { describeElement } from './engine/offers.js';
 import { LiveDriver } from './live/live.js';
+import { markTextScript, type MarkTextResult } from './page/mark-text.js';
 import { runTask, type EngineSettings, type TaskInput } from './engine/task.js';
 import { speedSettings, type SpeedConfiguration } from './engine/speed-settings.js';
 import { DESCRIPTORS } from './descriptors.js';
@@ -117,6 +118,13 @@ export class BrowserService {
         if (!session || session.tab.isClosed) return null;
         session.lastUsed = Date.now();
         return session.tab.screenshot({ format: 'jpeg', width: 1024, quality: 60 });
+      },
+      markText: async (id, text) => {
+        const session = this.sessions.get(id);
+        if (!session || session.tab.isClosed) return { found: false };
+        if (session.tab instanceof UserTab) return session.tab.markText(text);
+        const out = await sessionOps.evaluate(session.tab, { expression: markTextScript(text) });
+        return ((out['value'] ?? null) as MarkTextResult | null) ?? { found: false };
       },
     });
     this.sweeper = setInterval(() => {
