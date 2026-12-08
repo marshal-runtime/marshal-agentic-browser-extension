@@ -475,6 +475,8 @@ export class BrowserService {
         ...(element.options ? { options: element.options } : {}),
       })),
       canScrollDown: snap.canScrollDown,
+      viewport: snap.viewport,
+      ...viewportNote(session.tab, snap.viewport),
       ...(shotPath ? { screenshotPath: shotPath } : {}),
     };
   }
@@ -972,3 +974,20 @@ export function parseAction(value: unknown): TargetAction {
 }
 
 export type { CapabilityDescriptor };
+
+/**
+ * A phone-sized tab whose page widened its own layout viewport (content wider than the screen, e.g. an off-canvas drawer):
+ * measurements and fixed overlays then follow the wide layout, not the phone's screen, and a picture of it looks cropped
+ * (ATA Wear, 2026-12-08: a 390 px tab became 770x1667 after a scroll, so a centred pop-up landed cut off in a corner).
+ * Said once in the snapshot so the caller does not trust such a state as what a visitor sees.
+ */
+function viewportNote(
+  tab: unknown,
+  seen: { readonly w: number; readonly h: number },
+): Record<string, unknown> {
+  const pinned = (tab as { viewport?: () => { width: number; height: number; pinned: boolean } }).viewport?.();
+  if (!pinned?.pinned || Math.abs(seen.w - pinned.width) <= 2) return {};
+  return {
+    viewportNote: `The page widened its layout viewport to ${String(seen.w)}x${String(seen.h)} while the tab is ${String(pinned.width)}x${String(pinned.height)}: it has content wider than the screen. Fixed overlays and pictures follow the wide layout, so what you measure here may not be what a visitor sees; dismiss overlays before scrolling and check a picture before reporting it.`,
+  };
+}

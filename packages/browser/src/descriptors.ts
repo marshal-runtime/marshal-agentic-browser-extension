@@ -176,6 +176,8 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
       text: { type: 'string' },
       elements: { type: 'array' },
       canScrollDown: { type: 'boolean' },
+      viewport: { type: 'object' },
+      viewportNote: { type: 'string' },
       screenshotPath: { type: 'string' },
     }),
   },
