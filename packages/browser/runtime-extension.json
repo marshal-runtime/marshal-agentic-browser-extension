@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "identity": "@marshal/browser",
   "displayName": "Browser",
-  "version": "0.5.1-live.5",
+  "version": "0.5.1-live.10",
   "entrypoint": "dist/runtime.cjs",
   "moduleFormat": "commonjs-bundle-v1",
   "configuration": {
@@ -120,6 +120,8 @@
       "browser.session.record.start",
       "browser.session.record.stop",
       "browser.live.start",
+      "browser.live.task",
+      "browser.live.say",
       "browser.live.stop"
     ]
   }

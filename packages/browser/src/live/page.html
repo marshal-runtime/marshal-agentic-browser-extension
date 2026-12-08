@@ -108,7 +108,8 @@ function onMessage(msg) {
     closeRows();
     var since = S.sentAt || S.lastHeard;
     if (since) { var d = Date.now() - since; S.firstToolAfter.push(d); note("first_tool", { ms: d }); S.sentAt = 0; S.lastHeard = 0; }
-    runTools(msg.toolCall.functionCalls);
+    var calls = msg.toolCall.functionCalls;
+    S.chain = (S.chain || Promise.resolve()).then(function () { return runTools(calls); }).catch(function (e) { note("tool_chain_error", { error: String(e) }); });
   }
   var sc = msg.serverContent;
   if (sc) {
@@ -135,6 +136,7 @@ async function startMic() {
     carry = (carry - input.length) % ratio; if (carry < 0) carry += ratio;
     S.inLevel = peak;
     if (!S.micOn) { S.micOn = true; note("mic_on"); }
+    S.micAt = Date.now();
     if (batch.length >= 1600) { var pcm = new Int16Array(batch.length); for (var i = 0; i < batch.length; i++) pcm[i] = batch[i] * 32767; batch = []; if (S.ready) send({ realtimeInput: { audio: { data: b64(pcm.buffer), mimeType: "audio/pcm;rate=16000" } } }); }
   };
 }
@@ -163,6 +165,11 @@ function stop() { if (S.ws) S.ws.close(1000); cleanup(); }
 $("talk").onclick = function () { if (S.ws && S.ws.readyState <= 1) stop(); else start(); };
 $("say").onsubmit = function (e) { e.preventDefault(); var t = $("text").value.trim(); if (!t || !S.ready) return; $("text").value = ""; closeRows(); row("you", t); closeRows(); S.sentAt = Date.now(); note("typed", { text: t }); sendText(t); };
 window.__live.start = start; window.__live.say = function (t) { $("text").value = t; $("say").requestSubmit(); };
+
+setInterval(function () {
+  [S.inCtx, S.out].forEach(function (c) { if (c && c.state === "suspended") { note("audio_resumed"); c.resume(); } });
+  if (S.ready && S.micAt && Date.now() - S.micAt > 2000) { note("mic_silent"); setState("Live (microphone stopped: click Talk again)"); S.micAt = 0; }
+}, 1000);
 
 // Voice bars: Live's voice while it plays, the microphone otherwise.
 (function bars() {

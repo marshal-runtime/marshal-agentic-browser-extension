@@ -3,7 +3,7 @@
  * process; an idle one is closed after IDLE_MS. Screenshots are written to files and returned by path, never inlined.
  */
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { AppService, defaultPackageRoot, type AppServiceDeps } from './app/service.js';
@@ -114,6 +114,13 @@ export class BrowserService {
     this.live = new LiveDriver({
       invoke: async (name, args) => (await this.invoke(name, args)).output as Record<string, unknown>,
       frame: async (id) => {
+        if (this.apps.owns(id)) {
+          const shot = await this.apps.screenshot({ sessionId: id });
+          if (typeof shot['path'] !== 'string') return null;
+          const data = (await readFile(shot['path'])).toString('base64');
+          await rm(shot['path'], { force: true });
+          return { data, mimeType: 'image/png' };
+        }
         const session = this.sessions.get(id);
         if (!session || session.tab.isClosed) return null;
         session.lastUsed = Date.now();
@@ -209,8 +216,12 @@ export class BrowserService {
           return { output: await this.status(decider, bridge) };
         case 'browser.live.start':
           return { output: await this.live.start(args) };
+        case 'browser.live.task':
+          return { output: await this.live.task(args) };
+        case 'browser.live.say':
+          return { output: await this.live.say(args) };
         case 'browser.live.stop':
-          return { output: await this.live.stop() };
+          return { output: await this.live.stop(args) };
         case 'browser.chrome.install':
           return { output: await this.installChrome(args, bridge) };
         case 'browser.session.open':
