@@ -1,33 +1,20 @@
 /**
- * browser.live: a voice call with Gemini Live that drives a managed Chrome tab in real time. Bootstrapped from the
- * zygstinct web journey's voice call (apps/web/src/lib/journey/voice/token.ts): the server mints a one-use Live token
- * through Zyg's LiteLLM with the model, instructions and tools locked inside it; the call page holds only that token.
- * The page runs each tool call by POSTing it here, and this code runs it on the session through the same paths as
- * browser.session.snapshot / act. Prototype: local only.
+ * The page tools a Gemini Live session uses to drive a browser tab or a Mac app (computer use) through this
+ * extension's sessions. @marshal/live holds the Live session, the key and the voice; it reads the tool declarations
+ * and instructions from browser.live.tools and runs each call through browser.live.tool, so this file is the one
+ * source of truth for what Live can do in a page. No key, token or server lives in this extension.
  */
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import fs from 'fs';
-import http from 'http';
 import os from 'node:os';
 import path from 'node:path';
-import type { AddressInfo } from 'node:net';
 import { PRESS_KEYS } from '../target.js';
-import LIVE_PAGE_HTML from './page.html';
 
-export const LIVE_DEFAULT_MODEL = 'gemini-4-live';
-export const LIVE_DEFAULT_VOICE = 'Charon';
-const LITELLM_TOKEN_URL = 'https://litellm.nolos.io/gemini/v1alpha/auth_tokens';
-export const LIVE_SOCKET_URL =
-  'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained';
-const CALL_MAX_MS = 30 * 60_000;
-const OPEN_WITHIN_MS = 5 * 60_000;
 const PAGE_TEXT_MAX = 3_000;
 const ELEMENTS_MAX = 150;
 
-export interface LiveHost {
+export interface LiveToolHost {
   invoke(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>>;
-  frame(sessionId: string): Promise<{ data: string; mimeType: string } | null>;
   markText(sessionId: string, text: string): Promise<{ found: boolean; selected?: string }>;
 }
 
@@ -119,52 +106,6 @@ export const LIVE_APP_TOOLS = LIVE_TOOLS.filter((tool) => APP_TOOL_NAMES.has(too
 
 export type Kind = 'browser' | 'app';
 
-function setup(model: string, voice: string, kind: Kind): Record<string, unknown> {
-  return {
-    model: `models/${model}`,
-    generationConfig: {
-      responseModalities: ['AUDIO'],
-      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } },
-    },
-    systemInstruction: { parts: [{ text: kind === 'app' ? APP_INSTRUCTIONS : INSTRUCTIONS }] },
-    tools: [{ functionDeclarations: kind === 'app' ? LIVE_APP_TOOLS : LIVE_TOOLS }],
-    inputAudioTranscription: {},
-    outputAudioTranscription: {},
-  };
-}
-
-export function readKey(): Promise<string> {
-  const fromEnv = process.env['LITELLM_API_KEY']?.trim();
-  if (fromEnv) return Promise.resolve(fromEnv);
-  return new Promise((resolve, reject) =>
-    execFile(
-      'gcloud',
-      ['secrets', 'versions', 'access', 'latest', '--secret', 'zs-litellm-key', '--project', 'zyg-ecom-zygstinct'],
-      { timeout: 20_000 },
-      (error, stdout) => (error || !stdout.trim() ? reject(new Error('LIVE_NO_KEY: could not read zs-litellm-key with gcloud')) : resolve(stdout.trim())),
-    ),
-  );
-}
-
-export async function mintToken(key: string, model: string, voice: string, kind: Kind): Promise<string> {
-  const now = Date.now();
-  const response = await fetch(LITELLM_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      uses: 1,
-      expireTime: new Date(now + CALL_MAX_MS).toISOString(),
-      newSessionExpireTime: new Date(now + OPEN_WITHIN_MS).toISOString(),
-      bidiGenerateContentSetup: setup(model, voice, kind),
-    }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) throw new Error(`LIVE_TOKEN_REFUSED: ${String(response.status)}`);
-  const name = ((await response.json()) as { name?: unknown }).name;
-  if (typeof name !== 'string' || !name) throw new Error('LIVE_TOKEN_BAD_ANSWER');
-  return name;
-}
-
 /** The page as the model reads it: short, refs first. */
 export function pageText(snap: Record<string, unknown>): string {
   const elements = Array.isArray(snap['elements']) ? (snap['elements'] as Record<string, unknown>[]) : [];
@@ -207,120 +148,38 @@ function actionOf(name: string, args: Record<string, unknown>, kind: Kind): Reco
   }
 }
 
-interface Call {
-  readonly sessionId: string;
-  readonly kind: Kind;
-  readonly server: http.Server;
-  readonly url: string;
-}
 
-export class LiveDriver {
-  /** Every open call by its session: calls never touch each other (one starting does not end another). */
-  private readonly calls = new Map<string, Call>();
-  private readonly agents = new Map<string, LiveAgent>();
+/** Runs Live's page tools on one session of this extension, and logs each call (locally) so a failed call can be read back. */
+export class LiveTools {
+  constructor(
+    private readonly host: LiveToolHost,
+    private readonly logFile: string = path.join(os.homedir(), '.marshal', 'browser', 'live-tools.jsonl'),
+  ) {}
 
-  constructor(private readonly host: LiveHost) {}
-
-  async start(args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const app = typeof args['app'] === 'string' ? args['app'].trim() : '';
-    if (app) return this.startApp(app, args);
-    const model = typeof args['model'] === 'string' && args['model'] ? args['model'] : LIVE_DEFAULT_MODEL;
-    const voice = typeof args['voice'] === 'string' && args['voice'] ? args['voice'] : LIVE_DEFAULT_VOICE;
-    const startUrl = typeof args['startUrl'] === 'string' && args['startUrl'] ? args['startUrl'] : 'https://www.google.com';
-    const profile = args['profile'] === 'visitor' ? 'visitor' : 'agent';
-    // The person's own Chrome by default (their logins, a real browser that sites do not take for a bot); the managed
-    // Chrome when asked for, or when their Chrome is not connected.
-    const wantUser = args['on'] !== 'managed';
-    const key = readKey();
-    let opened: Record<string, unknown> = wantUser ? await this.host.invoke('browser.session.open', { on: 'user', url: startUrl }) : { ok: false };
-    const backend = wantUser && opened['ok'] === true ? 'user' : 'managed';
-    const fallback = wantUser && backend === 'managed' ? String(opened['reason'] ?? opened['error'] ?? 'not connected') : null;
-    if (backend === 'managed')
-      opened = await this.host.invoke('browser.session.open', { url: startUrl, profile, viewport: { width: 1280, height: 800 } });
-    const keyText = await key;
-    if (opened['ok'] !== true || typeof opened['sessionId'] !== 'string')
-      return { ok: false, error: String(opened['error'] ?? 'could not open a tab') };
-    return this.openCall(opened['sessionId'], 'browser', keyText, model, voice, args, { backend, ...(fallback ? { fallback } : {}) });
+  spec(kind: Kind): Record<string, unknown> {
+    return { ok: true, kind, instructions: kind === 'app' ? APP_INSTRUCTIONS : INSTRUCTIONS, tools: kind === 'app' ? LIVE_APP_TOOLS : LIVE_TOOLS };
   }
 
-  /** Computer use: the call drives a native Mac app through the app backend (Accessibility), same tools minus the web ones. */
-  private async startApp(app: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const model = typeof args['model'] === 'string' && args['model'] ? args['model'] : LIVE_DEFAULT_MODEL;
-    const voice = typeof args['voice'] === 'string' && args['voice'] ? args['voice'] : LIVE_DEFAULT_VOICE;
-    const key = readKey();
-    const opened = await this.host.invoke('browser.session.open', { on: 'app', app });
-    const keyText = await key;
-    if (opened['ok'] !== true || typeof opened['sessionId'] !== 'string')
-      return { ok: false, error: String(opened['error'] ?? opened['reason'] ?? `could not open ${app}`) };
-    return this.openCall(opened['sessionId'], 'app', keyText, model, voice, args, { backend: 'app' });
+  async run(sessionId: string, kind: Kind, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const started = Date.now();
+    const result: Record<string, unknown> = await this.runTool(sessionId, kind, name, args).catch((error: unknown) => ({
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    }));
+    this.log({ at: new Date().toISOString(), sessionId, kind, name, args, ok: result['ok'] !== false, ms: Date.now() - started, error: result['error'], found: Array.isArray(result['pages']) ? result['pages'].length : undefined });
+    return { ...result, ms: Date.now() - started };
   }
 
-  private async openCall(
-    sessionId: string,
-    kind: Kind,
-    key: string,
-    model: string,
-    voice: string,
-    args: Record<string, unknown>,
-    extra: Record<string, unknown>,
-  ): Promise<Record<string, unknown>> {
-    const nonce = randomBytes(16).toString('hex');
-    const server = http.createServer((request, response) => void this.serve(nonce, sessionId, kind, key, model, voice, request, response));
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const port = (server.address() as AddressInfo).port;
-    const url = `http://127.0.0.1:${String(port)}/${nonce}/`;
-    this.calls.set(sessionId, { sessionId, kind, server, url });
-    if (args['open'] !== false) execFile('open', ['-a', 'Google Chrome', url], () => undefined);
-    return { ok: true, url, sessionId, model, voice, ...extra };
-  }
-
-  /** Agent mode: Live gets a goal in text, drives the tab or app itself, and answers in text. No call page, no server. */
-  async task(args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const goal = typeof args['goal'] === 'string' ? args['goal'].trim() : '';
-    if (!goal) return { ok: false, error: 'goal is required' };
-    const app = typeof args['app'] === 'string' ? args['app'].trim() : '';
-    const kind: Kind = app ? 'app' : 'browser';
-    const model = typeof args['model'] === 'string' && args['model'] ? args['model'] : LIVE_DEFAULT_MODEL;
-    const key = readKey();
-    let opened: Record<string, unknown>;
-    if (app) opened = await this.host.invoke('browser.session.open', { on: 'app', app });
-    else {
-      const startUrl = typeof args['startUrl'] === 'string' && args['startUrl'] ? args['startUrl'] : 'https://www.google.com';
-      opened = args['on'] !== 'managed' ? await this.host.invoke('browser.session.open', { on: 'user', url: startUrl }) : { ok: false };
-      if (opened['ok'] !== true) opened = await this.host.invoke('browser.session.open', { url: startUrl, profile: 'agent', viewport: { width: 1280, height: 800 } });
+  private log(entry: Record<string, unknown>): void {
+    try {
+      fs.mkdirSync(path.dirname(this.logFile), { recursive: true });
+      fs.appendFileSync(this.logFile, JSON.stringify(entry) + '\n');
+    } catch {
+      // logging never fails a tool
     }
-    if (opened['ok'] !== true || typeof opened['sessionId'] !== 'string') return { ok: false, error: String(opened['error'] ?? opened['reason'] ?? 'could not open') };
-    const sessionId = opened['sessionId'];
-    const agent = new LiveAgent(await mintToken(await key, model, LIVE_DEFAULT_VOICE, kind), model, (name, toolArgs) => this.runTool(sessionId, name, toolArgs, kind));
-    await agent.connect();
-    this.agents.set(sessionId, agent);
-    const snap = await this.host.invoke('browser.session.snapshot', { sessionId });
-    const turn = await agent.say(JSON.stringify({ from: 'agent', goal, page: pageText(snap), ask: 'Do the goal yourself, step by step, then say in one or two sentences what you did and what you see now.' }), Number(args['timeoutMs'] ?? 120_000));
-    return { ok: true, sessionId, ...turn };
   }
 
-  /** Agent mode: one more message to a running agent-mode Live (a follow-up target, a question, a correction). */
-  async say(args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const agent = this.agents.get(String(args['sessionId'] ?? ''));
-    if (!agent) return { ok: false, error: 'no live agent with that sessionId: start one with browser.live.task' };
-    return { ok: true, sessionId: String(args['sessionId']), ...(await agent.say(String(args['text'] ?? ''), Number(args['timeoutMs'] ?? 120_000))) };
-  }
-
-  /** Ends one call (sessionId) or, with none given, every call. */
-  async stop(args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
-    const only = typeof args['sessionId'] === 'string' ? args['sessionId'] : null;
-    for (const [id, agent] of this.agents) if (!only || id === only) { agent.close(); this.agents.delete(id); if (!this.calls.has(id)) await this.host.invoke('browser.session.close', { sessionId: id }).catch(() => null); }
-    const ending = [...this.calls.values()].filter((call) => !only || call.sessionId === only);
-    for (const call of ending) {
-      this.calls.delete(call.sessionId);
-      call.server.closeAllConnections();
-      await new Promise<void>((resolve) => call.server.close(() => resolve()));
-      await this.host.invoke('browser.session.close', { sessionId: call.sessionId }).catch(() => null);
-    }
-    return { ok: true, stopped: ending.length > 0 };
-  }
-
-  async runTool(sessionId: string, name: string, args: Record<string, unknown>, kind: Kind = 'browser'): Promise<Record<string, unknown>> {
+  private async runTool(sessionId: string, kind: Kind, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (name === 'copy') return copyToClipboard(String(args['text'] ?? ''));
     if (name === 'select_text') return this.selectText(sessionId, String(args['text'] ?? ''));
     if (name === 'history') return searchHistory(String(args['query'] ?? ''), Number(args['days'] ?? 30));
@@ -345,61 +204,11 @@ export class LiveDriver {
     return { ok: true, page: pageText(snap) };
   }
 
-  /** Finds, selects and marks text on the page (the fixed script of page/mark-text.ts, on either backend). */
   private async selectText(sessionId: string, text: string): Promise<Record<string, unknown>> {
     if (!text.trim()) return { ok: false, error: 'no text' };
     const marked = await this.host.markText(sessionId, text);
     if (!marked.found) return { ok: false, error: 'text not found on the page; use the exact words from the latest page' };
     return { ok: true, selected: marked.selected ?? text };
-  }
-
-  private async serve(
-    nonce: string,
-    sessionId: string,
-    kind: Kind,
-    key: string,
-    model: string,
-    voice: string,
-    request: http.IncomingMessage,
-    response: http.ServerResponse,
-  ): Promise<void> {
-    const base = `/${nonce}/`;
-    const path = request.url ?? '';
-    const json = (status: number, value: unknown) => {
-      response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      response.end(JSON.stringify(value));
-    };
-    try {
-      if (!path.startsWith(base)) return json(404, { ok: false });
-      const route = path.slice(base.length);
-      if (request.method === 'GET' && route === '') {
-        response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-        return void response.end(LIVE_PAGE_HTML);
-      }
-      if (request.method === 'POST' && route === 'token') {
-        // One token per call press: each one opens one Live session.
-        const token = await mintToken(key, model, voice, kind);
-        const snap = await this.host.invoke('browser.session.snapshot', { sessionId });
-        return json(200, { ok: true, token, socketUrl: LIVE_SOCKET_URL, model, page: pageText(snap) });
-      }
-      if (request.method === 'GET' && route.startsWith('frame')) {
-        const shot = await this.host.frame(sessionId);
-        if (!shot) return json(410, { ok: false });
-        response.writeHead(200, { 'content-type': shot.mimeType, 'cache-control': 'no-store' });
-        return void response.end(Buffer.from(shot.data, 'base64'));
-      }
-      if (request.method === 'POST' && route === 'tool') {
-        let body = '';
-        for await (const chunk of request) body += String(chunk);
-        const { name, args } = JSON.parse(body) as { name: string; args?: Record<string, unknown> };
-        const started = Date.now();
-        const result = await this.runTool(sessionId, name, args ?? {}, kind);
-        return json(200, { ...result, ms: Date.now() - started });
-      }
-      return json(404, { ok: false });
-    } catch (error) {
-      return json(500, { ok: false, error: error instanceof Error ? error.message : String(error) });
-    }
   }
 }
 
@@ -412,151 +221,75 @@ function copyToClipboard(text: string): Promise<Record<string, unknown>> {
   });
 }
 
-/** Chrome's history file of the profile the person's Chrome runs (read from a copy: Chrome locks the live file). */
+/** Every Chrome profile's history file on this Mac (the person browses in more than one). */
 function chromeHistoryFiles(): string[] {
   const root = path.join(os.homedir(), 'Library', 'Application Support', 'Google', 'Chrome');
-  let last: string | undefined;
+  let names: string[] = [];
   try {
-    const state = JSON.parse(fs.readFileSync(path.join(root, 'Local State'), 'utf8')) as { profile?: { last_used?: string } };
-    last = state.profile?.last_used;
+    names = fs.readdirSync(root).filter((name) => fs.existsSync(path.join(root, name, 'History')));
   } catch {
-    last = undefined;
+    return [];
   }
-  return [...new Set([last, 'Default'].filter((name): name is string => !!name))]
-    .map((name) => path.join(root, name, 'History'))
-    .filter((file) => fs.existsSync(file));
+  return names.map((name) => path.join(root, name, 'History'));
 }
 
-async function searchHistory(query: string, days: number): Promise<Record<string, unknown>> {
+interface Visit {
+  url: string;
+  title: string;
+  visits: number;
+  last: string;
+  lastVisit: number;
+}
+
+/** A copy of one profile's history (with its journal, so the newest visits are in it), queried read-only. */
+async function queryHistory(file: string, where: string, after: number): Promise<Visit[]> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'marshal-live-history-'));
+  try {
+    const copy = path.join(dir, 'History');
+    fs.copyFileSync(file, copy);
+    if (fs.existsSync(file + '-journal')) fs.copyFileSync(file + '-journal', copy + '-journal');
+    const sql = `SELECT url, title, visit_count AS visits, last_visit_time AS lastVisit, datetime(last_visit_time/1000000-11644473600,'unixepoch','localtime') AS last FROM urls WHERE last_visit_time > ${String(after)} AND ${where} ORDER BY last_visit_time DESC LIMIT 20;`;
+    const stdout = await new Promise<string>((resolve, reject) =>
+      execFile('sqlite3', ['-json', copy, sql], { timeout: 10_000, maxBuffer: 4_000_000 }, (error, out) => (error ? reject(error) : resolve(out))),
+    );
+    return stdout.trim() ? (JSON.parse(stdout) as Visit[]) : [];
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export async function searchHistory(query: string, days: number): Promise<Record<string, unknown>> {
   const words = query.split(/\s+/).filter(Boolean).slice(0, 6);
   if (words.length === 0) return { ok: false, error: 'no query' };
-  const file = chromeHistoryFiles()[0];
-  if (!file) return { ok: false, error: 'no Chrome history found on this Mac' };
-  const copy = path.join(os.tmpdir(), `marshal-live-history-${randomBytes(6).toString('hex')}.sqlite`);
-  fs.copyFileSync(file, copy);
+  const files = chromeHistoryFiles();
+  if (files.length === 0) return { ok: false, error: 'no Chrome history found on this Mac' };
   // Chrome stores microseconds since 1601-01-01.
-  const since = (Date.now() + 11_644_473_600_000 - Math.max(1, Math.min(days || 30, 365)) * 86_400_000) * 1000;
+  const window = Math.max(1, Math.min(days || 30, 3650));
+  const since = (Date.now() + 11_644_473_600_000 - window * 86_400_000) * 1000;
   const quote = (word: string) => `'%${word.replace(/'/g, "''").replace(/[%_]/g, '')}%'`;
   const where = words.map((word) => `(title LIKE ${quote(word)} OR url LIKE ${quote(word)})`).join(' AND ');
-  const sql = (after: number) =>
-    `SELECT url, title, visit_count AS visits, datetime(last_visit_time/1000000-11644473600,'unixepoch','localtime') AS last FROM urls WHERE last_visit_time > ${String(after)} AND ${where} ORDER BY last_visit_time DESC LIMIT 12;`;
-  const run = (after: number) =>
-    new Promise<Record<string, unknown>[]>((resolve, reject) =>
-      execFile('sqlite3', ['-readonly', '-json', copy, sql(after)], { timeout: 10_000, maxBuffer: 4_000_000 }, (error, stdout) =>
-        error ? reject(error) : resolve(stdout.trim() ? (JSON.parse(stdout) as Record<string, unknown>[]) : []),
-      ),
-    );
+  const search = async (after: number) => {
+    const all = (await Promise.all(files.map((file) => queryHistory(file, where, after).catch(() => [] as Visit[])))).flat();
+    const byUrl = new Map<string, Visit>();
+    for (const visit of all) {
+      const seen = byUrl.get(visit.url);
+      if (!seen || seen.lastVisit < visit.lastVisit) byUrl.set(visit.url, visit);
+    }
+    return [...byUrl.values()].sort((a, b) => b.lastVisit - a.lastVisit).slice(0, 12);
+  };
   try {
-    let pages = await run(since);
-    let note = `visits from the last ${String(days || 30)} days`;
+    let pages = await search(since);
+    let note = `${String(pages.length)} pages visited in the last ${String(window)} days, newest first`;
     if (pages.length === 0) {
-      pages = await run(0);
+      pages = await search(0);
       note = pages.length ? 'nothing in that window; these are older visits' : 'no visit matches these words: say so and suggest other words';
     }
-    return { ok: true, note, pages: pages.map((page) => ({ ...page, url: String(page['url']).slice(0, 300) })) };
+    return {
+      ok: true,
+      note,
+      pages: pages.map((page) => ({ url: String(page.url).slice(0, 300), title: page.title, visits: page.visits, last: page.last })),
+    };
   } catch (error) {
     return { ok: false, error: `history unreadable: ${error instanceof Error ? error.message.slice(0, 120) : String(error)}` };
-  } finally {
-    fs.rmSync(copy, { force: true });
-  }
-}
-
-interface Step {
-  readonly tool: string;
-  readonly args: Record<string, unknown>;
-  readonly ok: boolean;
-  readonly ms: number;
-  readonly error?: string;
-}
-
-/** One Live session held in Node over a WebSocket: text in, tool calls run here in order, transcript of its speech out. */
-class LiveAgent {
-  private socket: WebSocket | null = null;
-  private waiter: ((done: boolean) => void) | null = null;
-  private said = '';
-  private steps: Step[] = [];
-  private busy = Promise.resolve();
-  private toolsPending = 0;
-  private lastHeardAt = 0;
-
-  constructor(
-    private readonly token: string,
-    private readonly model: string,
-    private readonly run: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>,
-  ) {}
-
-  connect(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const socket = new WebSocket(`${LIVE_SOCKET_URL}?access_token=${encodeURIComponent(this.token)}`);
-      this.socket = socket;
-      const timer = setTimeout(() => reject(new Error('LIVE_CONNECT_TIMEOUT')), 15_000);
-      socket.onopen = () => socket.send(JSON.stringify({ setup: { model: `models/${this.model}` } }));
-      socket.onerror = () => reject(new Error('LIVE_SOCKET_ERROR'));
-      socket.onclose = () => this.waiter?.(true);
-      socket.onmessage = async (event) => {
-        const text = typeof event.data === 'string' ? event.data : Buffer.from(await (event.data as Blob).arrayBuffer()).toString('utf8');
-        const message = JSON.parse(text) as Record<string, any>;
-        if (message['setupComplete']) {
-          clearTimeout(timer);
-          resolve();
-          return;
-        }
-        this.onMessage(message);
-      };
-    });
-  }
-
-  private onMessage(message: Record<string, any>): void {
-    this.lastHeardAt = Date.now();
-    const calls = message['toolCall']?.functionCalls as { id: string; name: string; args?: Record<string, unknown> }[] | undefined;
-    if (calls) {
-      this.toolsPending++;
-      this.busy = this.busy.then(async () => {
-        const responses = [];
-        for (const call of calls) {
-          const started = Date.now();
-          const result = await this.run(call.name, call.args ?? {}).catch((error: unknown) => ({ ok: false, error: String(error) }));
-          this.steps.push({ tool: call.name, args: call.args ?? {}, ok: result['ok'] === true, ms: Date.now() - started, ...(result['ok'] === true ? {} : { error: String(result['error'] ?? '') }) });
-          responses.push({ id: call.id, name: call.name, response: result });
-        }
-        this.socket?.send(JSON.stringify({ toolResponse: { functionResponses: responses } }));
-        this.toolsPending--;
-      });
-    }
-    const content = message['serverContent'];
-    if (content?.outputTranscription?.text) this.said += String(content.outputTranscription.text);
-    // A turn ends the reply only when no tool is still running (Live speaks a few words between steps).
-    if (content?.turnComplete) void this.busy.then(() => { if (this.toolsPending === 0) this.waiter?.(false); });
-  }
-
-  async say(text: string, timeoutMs: number): Promise<Record<string, unknown>> {
-    if (!this.socket || this.socket.readyState !== 1) return { ok: false, error: 'the Live session has ended' };
-    this.said = '';
-    this.steps = [];
-    const started = Date.now();
-    // Settle on a turn that is followed by 2.5 s of quiet: Live often ends a turn, then continues after a tool answer.
-    const ended = await new Promise<boolean>((resolve) => {
-      let quiet: NodeJS.Timeout | null = null;
-      const hard = setTimeout(() => resolve(true), Math.min(Math.max(timeoutMs, 5_000), 300_000));
-      this.waiter = (closed) => {
-        if (quiet) clearTimeout(quiet);
-        if (closed) { clearTimeout(hard); resolve(true); return; }
-        // Done once Live has said nothing and run nothing for 2.5 s (its words still stream in after turnComplete).
-        const check = () => {
-          const idle = Date.now() - this.lastHeardAt;
-          if (idle >= 2_500 && this.toolsPending === 0) { clearTimeout(hard); resolve(false); }
-          else quiet = setTimeout(check, Math.max(250, 2_500 - idle));
-        };
-        quiet = setTimeout(check, 2_500);
-      };
-      this.socket!.send(JSON.stringify({ realtimeInput: { text } }));
-    });
-    this.waiter = null;
-    return { reply: this.said.trim(), steps: this.steps, ms: Date.now() - started, ...(ended ? { stoppedEarly: true } : {}) };
-  }
-
-  close(): void {
-    this.socket?.close(1000);
-    this.socket = null;
   }
 }

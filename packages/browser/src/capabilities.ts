@@ -19,7 +19,7 @@ import type {
 } from './contracts.js';
 import { DecideError, type Decider } from './engine/decider.js';
 import { describeElement } from './engine/offers.js';
-import { LiveDriver } from './live/live.js';
+import { LiveTools, type Kind as LiveKind } from './live/live.js';
 import { markTextScript, type MarkTextResult } from './page/mark-text.js';
 import { runTask, type EngineSettings, type TaskInput } from './engine/task.js';
 import { speedSettings, type SpeedConfiguration } from './engine/speed-settings.js';
@@ -83,8 +83,8 @@ export class BrowserService {
   private installHelper: AxHelperClient | undefined;
   /** Task lifecycle, live view and recording (src/lifecycle.ts). */
   readonly lifecycle: Lifecycle;
-  /** browser.live: a Gemini Live voice call that drives one managed tab (src/live/live.ts). */
-  private readonly live: LiveDriver;
+  /** browser.live.tools / browser.live.tool: the page tools @marshal/live's sessions drive (src/live/live.ts). */
+  private readonly live: LiveTools;
 
   constructor(
     private readonly deciderFor: (context?: InvocationContext) => Decider,
@@ -111,21 +111,8 @@ export class BrowserService {
       ...(execute ? { execute } : {}),
       ...(configuration.ffmpegPath ? { ffmpegPath: configuration.ffmpegPath } : {}),
     });
-    this.live = new LiveDriver({
+    this.live = new LiveTools({
       invoke: async (name, args) => (await this.invoke(name, args)).output as Record<string, unknown>,
-      frame: async (id) => {
-        if (this.apps.owns(id)) {
-          const shot = await this.apps.screenshot({ sessionId: id });
-          if (typeof shot['path'] !== 'string') return null;
-          const data = (await readFile(shot['path'])).toString('base64');
-          await rm(shot['path'], { force: true });
-          return { data, mimeType: 'image/png' };
-        }
-        const session = this.sessions.get(id);
-        if (!session || session.tab.isClosed) return null;
-        session.lastUsed = Date.now();
-        return session.tab.screenshot({ format: 'jpeg', width: 1024, quality: 60 });
-      },
       markText: async (id, text) => {
         const session = this.sessions.get(id);
         if (!session || session.tab.isClosed) return { found: false };
@@ -153,7 +140,6 @@ export class BrowserService {
 
   async dispose(): Promise<void> {
     clearInterval(this.sweeper);
-    await this.live.stop().catch(() => null);
     await this.lifecycle.dispose();
     const all = [...this.sessions.values()];
     this.sessions.clear();
@@ -214,14 +200,17 @@ export class BrowserService {
       switch (name) {
         case 'browser.status':
           return { output: await this.status(decider, bridge) };
-        case 'browser.live.start':
-          return { output: await this.live.start(args) };
-        case 'browser.live.task':
-          return { output: await this.live.task(args) };
-        case 'browser.live.say':
-          return { output: await this.live.say(args) };
-        case 'browser.live.stop':
-          return { output: await this.live.stop(args) };
+        case 'browser.live.tools':
+          return { output: this.live.spec(args['kind'] === 'app' ? 'app' : 'browser') };
+        case 'browser.live.tool':
+          return {
+            output: await this.live.run(
+              String(args['sessionId'] ?? ''),
+              (args['kind'] === 'app' ? 'app' : 'browser') as LiveKind,
+              String(args['name'] ?? ''),
+              (args['args'] && typeof args['args'] === 'object' ? args['args'] : {}) as Record<string, unknown>,
+            ),
+          };
         case 'browser.chrome.install':
           return { output: await this.installChrome(args, bridge) };
         case 'browser.session.open':
