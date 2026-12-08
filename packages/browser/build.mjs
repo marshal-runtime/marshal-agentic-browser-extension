@@ -18,6 +18,7 @@ await build({
   target: 'node22',
   external: ['@marshal/*'],
   legalComments: 'none',
+  loader: { '.html': 'text' },
 });
 
 /**

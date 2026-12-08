@@ -623,5 +623,36 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
       'high',
     ),
   },
+  {
+    protocolVersion: '1.0.0',
+    name: 'browser.live.start',
+    version: '0.1.0',
+    title: 'Start a live voice driver',
+    description:
+      'Prototype. Opens a managed Chrome tab and a call page (in the person\'s Chrome) where Gemini Live hears the person and drives the tab in real time through look/click/type/press/scroll/go_to/back. The token is minted through Zyg\'s LiteLLM; returns the call page url and sessionId.',
+    inputSchema: object({
+      startUrl: { type: 'string' },
+      profile: { enum: ['agent', 'visitor'] },
+      model: { type: 'string' },
+      voice: { type: 'string' },
+      open: { type: 'boolean', description: 'Open the call page in Google Chrome (default true).' },
+    }),
+    outputSchema: object({
+      ...OK_ERROR,
+      url: { type: 'string' },
+      sessionId: { type: 'string' },
+      model: { type: 'string' },
+      voice: { type: 'string' },
+    }),
+  },
+  {
+    protocolVersion: '1.0.0',
+    name: 'browser.live.stop',
+    version: '0.1.0',
+    title: 'Stop the live voice driver',
+    description: 'Closes the call page server and its tab.',
+    inputSchema: object({}),
+    outputSchema: object({ ...OK_ERROR, stopped: { type: 'boolean' } }),
+  },
   ...LIFECYCLE_DESCRIPTORS,
 ];

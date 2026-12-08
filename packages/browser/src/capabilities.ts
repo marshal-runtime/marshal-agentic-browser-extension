@@ -19,6 +19,7 @@ import type {
 } from './contracts.js';
 import { DecideError, type Decider } from './engine/decider.js';
 import { describeElement } from './engine/offers.js';
+import { LiveDriver } from './live/live.js';
 import { runTask, type EngineSettings, type TaskInput } from './engine/task.js';
 import { speedSettings, type SpeedConfiguration } from './engine/speed-settings.js';
 import { DESCRIPTORS } from './descriptors.js';
@@ -81,6 +82,8 @@ export class BrowserService {
   private installHelper: AxHelperClient | undefined;
   /** Task lifecycle, live view and recording (src/lifecycle.ts). */
   readonly lifecycle: Lifecycle;
+  /** browser.live: a Gemini Live voice call that drives one managed tab (src/live/live.ts). */
+  private readonly live: LiveDriver;
 
   constructor(
     private readonly deciderFor: (context?: InvocationContext) => Decider,
@@ -107,6 +110,15 @@ export class BrowserService {
       ...(execute ? { execute } : {}),
       ...(configuration.ffmpegPath ? { ffmpegPath: configuration.ffmpegPath } : {}),
     });
+    this.live = new LiveDriver({
+      invoke: async (name, args) => (await this.invoke(name, args)).output as Record<string, unknown>,
+      frame: async (id) => {
+        const session = this.sessions.get(id);
+        if (!session || session.tab.isClosed) return null;
+        session.lastUsed = Date.now();
+        return session.tab.screenshot({ format: 'jpeg', width: 1024, quality: 60 });
+      },
+    });
     this.sweeper = setInterval(() => {
       void this.sweep();
       void this.apps.sweep();
@@ -126,6 +138,7 @@ export class BrowserService {
 
   async dispose(): Promise<void> {
     clearInterval(this.sweeper);
+    await this.live.stop().catch(() => null);
     await this.lifecycle.dispose();
     const all = [...this.sessions.values()];
     this.sessions.clear();
@@ -186,6 +199,10 @@ export class BrowserService {
       switch (name) {
         case 'browser.status':
           return { output: await this.status(decider, bridge) };
+        case 'browser.live.start':
+          return { output: await this.live.start(args) };
+        case 'browser.live.stop':
+          return { output: await this.live.stop() };
         case 'browser.chrome.install':
           return { output: await this.installChrome(args, bridge) };
         case 'browser.session.open':

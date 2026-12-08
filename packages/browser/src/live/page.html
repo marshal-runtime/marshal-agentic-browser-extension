@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marshal Live Browser</title>
+<style>
+  :root { color-scheme: dark; --bg:#0e0f12; --card:#17191e; --fg:#e8e9ec; --muted:#8b8f98; --accent:#7c9cff; --ok:#4ade80; --bad:#f87171; --border:#262932; }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Inter", sans-serif; background:var(--bg); color:var(--fg); height:100vh; display:grid; grid-template-columns: 1fr 380px; }
+  #stage { padding:16px; display:flex; flex-direction:column; gap:8px; min-width:0; }
+  #addr { color:var(--muted); font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #frame { width:100%; flex:1; object-fit:contain; object-position:top; background:#000; border:1px solid var(--border); border-radius:10px; min-height:0; }
+  aside { border-left:1px solid var(--border); background:var(--card); display:flex; flex-direction:column; min-height:0; }
+  header { padding:16px; display:flex; gap:10px; align-items:center; border-bottom:1px solid var(--border); }
+  button { font:inherit; border:0; border-radius:999px; padding:10px 18px; cursor:pointer; background:var(--accent); color:#0b0d12; font-weight:600; }
+  button.stop { background:var(--bad); }
+  #state { color:var(--muted); font-size:13px; }
+  #bars { display:flex; gap:3px; align-items:center; height:22px; margin-left:auto; }
+  #bars i { width:4px; border-radius:2px; background:var(--accent); height:3px; transition:height 80ms; }
+  #log { flex:1; overflow:auto; padding:12px 16px; display:flex; flex-direction:column; gap:6px; }
+  .row { font-size:13px; }
+  .you { color:#fff; } .you::before { content:"You  "; color:var(--muted); }
+  .ai { color:#c7d2fe; } .ai::before { content:"Live  "; color:var(--muted); }
+  .tool { font-family: ui-monospace, Menlo, monospace; font-size:12px; color:var(--muted); }
+  .tool b { color:var(--ok); font-weight:500; } .tool.err b { color:var(--bad); }
+  form { display:flex; gap:8px; padding:12px 16px; border-top:1px solid var(--border); }
+  input { flex:1; font:inherit; background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:8px 10px; }
+  #stats { padding:8px 16px; color:var(--muted); font-size:12px; border-top:1px solid var(--border); }
+</style>
+</head>
+<body>
+<section id="stage"><div id="addr">starting...</div><img id="frame" alt="The browser Live drives"></section>
+<aside>
+  <header><button id="talk">Talk</button><span id="state">Not connected</span><div id="bars"><i></i><i></i><i></i><i></i><i></i></div></header>
+  <div id="log"></div>
+  <div id="stats">tools: 0</div>
+  <form id="say"><input id="text" placeholder="or type a command" autocomplete="off"><button type="submit">Send</button></form>
+</aside>
+<script>
+"use strict";
+var WORKLET = "registerProcessor('tap', class extends AudioWorkletProcessor { constructor(){ super(); this.on = true; this.port.onmessage = () => { this.on = false; }; } process(inputs){ const c = inputs[0][0]; if (this.on && c) this.port.postMessage(c.slice(0)); return this.on; } });";
+var S = { ws: null, ready: false, out: null, next: 0, sources: [], inCtx: null, stream: null, node: null, pending: [], toolCount: 0, toolMs: 0, lastHeard: 0, sentAt: 0, firstToolAfter: [], outLevel: 0, inLevel: 0 };
+window.__live = { events: [] };
+var $ = function (id) { return document.getElementById(id); };
+function note(type, data) { window.__live.events.push(Object.assign({ t: Date.now(), type: type }, data || {})); }
+function row(cls, text) {
+  var last = $("log").lastElementChild;
+  if (last && last.className === "row " + cls && (cls === "you" || cls === "ai") && last.dataset.open === "1") { last.textContent += text; }
+  else { var d = document.createElement("div"); d.className = "row " + cls; d.textContent = text; d.dataset.open = "1"; $("log").appendChild(d); }
+  $("log").scrollTop = $("log").scrollHeight;
+}
+function closeRows() { Array.prototype.forEach.call(document.querySelectorAll(".row"), function (r) { r.dataset.open = "0"; }); }
+function setState(s) { $("state").textContent = s; }
+
+// The browser picture: polled from the extension, newest frame only.
+var frameUrl = null;
+async function frames() {
+  for (;;) {
+    try {
+      var r = await fetch("frame?t=" + Date.now());
+      if (r.ok) { var b = await r.blob(); var u = URL.createObjectURL(b); $("frame").src = u; if (frameUrl) URL.revokeObjectURL(frameUrl); frameUrl = u; }
+    } catch (e) {}
+    await new Promise(function (ok) { setTimeout(ok, 120); });
+  }
+}
+frames();
+
+function b64(buf) { var bytes = new Uint8Array(buf), s = ""; for (var i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); }
+function unb64(s) { var bin = atob(s), out = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out.buffer; }
+function send(m) { if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(m)); }
+function sendText(text) { send({ realtimeInput: { text: text } }); }
+
+function play(buf) {
+  var pcm = new Int16Array(buf), f = new Float32Array(pcm.length), peak = 0;
+  for (var i = 0; i < pcm.length; i++) { f[i] = pcm[i] / 32768; peak = Math.max(peak, Math.abs(f[i])); }
+  var ab = S.out.createBuffer(1, f.length, 24000); ab.copyToChannel(f, 0);
+  var src = S.out.createBufferSource(); src.buffer = ab; src.connect(S.out.destination);
+  var at = Math.max(S.out.currentTime + 0.02, S.next); src.start(at); S.next = at + ab.duration;
+  S.sources.push(src); src.onended = function () { S.sources = S.sources.filter(function (x) { return x !== src; }); };
+  S.outLevel = peak;
+}
+function hush() { S.sources.forEach(function (s) { try { s.stop(); } catch (e) {} }); S.sources = []; S.next = 0; }
+
+async function runTools(calls) {
+  var answers = [];
+  for (var i = 0; i < calls.length; i++) {
+    var c = calls[i], t0 = performance.now();
+    var res;
+    try { var r = await fetch("tool", { method: "POST", body: JSON.stringify({ name: c.name, args: c.args || {} }) }); res = await r.json(); }
+    catch (e) { res = { ok: false, error: String(e) }; }
+    var ms = Math.round(performance.now() - t0);
+    S.toolCount++; S.toolMs += ms;
+    var d = document.createElement("div"); d.className = "row tool" + (res.ok ? "" : " err");
+    d.innerHTML = "<b>" + c.name + "</b> " + JSON.stringify(c.args || {}).slice(0, 90).replace(/</g, "&lt;") + "  " + ms + " ms" + (res.ok ? "" : "  " + String(res.error || "").slice(0, 80).replace(/</g, "&lt;"));
+    $("log").appendChild(d); $("log").scrollTop = $("log").scrollHeight;
+    note("tool", { name: c.name, args: c.args, ok: res.ok, ms: ms, serverMs: res.ms });
+    var page = res.page || ""; var m = /^URL: (.*)$/m.exec(page); if (m) $("addr").textContent = m[1];
+    answers.push({ id: c.id, name: c.name, response: { ok: res.ok, error: res.error, page: res.page } });
+  }
+  send({ toolResponse: { functionResponses: answers } });
+  $("stats").textContent = "tools: " + S.toolCount + "  avg " + Math.round(S.toolMs / Math.max(1, S.toolCount)) + " ms per tool" + (S.firstToolAfter.length ? "  ·  ask → first action: " + S.firstToolAfter.slice(-1)[0] + " ms" : "");
+}
+
+function onMessage(msg) {
+  if (msg.setupComplete) { S.ready = true; setState("Live"); note("ready"); startMic(); if (S.intro) sendText(S.intro); return; }
+  if (msg.toolCall && msg.toolCall.functionCalls) {
+    closeRows();
+    var since = S.sentAt || S.lastHeard;
+    if (since) { var d = Date.now() - since; S.firstToolAfter.push(d); note("first_tool", { ms: d }); S.sentAt = 0; S.lastHeard = 0; }
+    runTools(msg.toolCall.functionCalls);
+  }
+  var sc = msg.serverContent;
+  if (sc) {
+    if (sc.interrupted) { hush(); note("interrupted"); }
+    if (sc.inputTranscription && sc.inputTranscription.text) { row("you", sc.inputTranscription.text); S.lastHeard = Date.now(); note("heard", { text: sc.inputTranscription.text }); }
+    if (sc.outputTranscription && sc.outputTranscription.text) { row("ai", sc.outputTranscription.text); note("said", { text: sc.outputTranscription.text }); }
+    if (sc.modelTurn && sc.modelTurn.parts) sc.modelTurn.parts.forEach(function (p) { if (p.inlineData && p.inlineData.data) play(unb64(p.inlineData.data)); });
+    if (sc.turnComplete) { closeRows(); note("turn_complete"); }
+  }
+  if (msg.goAway) setState("Call ending soon");
+}
+
+async function startMic() {
+  try {
+    S.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch (e) { setState("Live (no microphone: type below)"); note("no_mic", { error: String(e) }); return; }
+  S.inCtx = new AudioContext();
+  await S.inCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" })));
+  var src = S.inCtx.createMediaStreamSource(S.stream); S.node = new AudioWorkletNode(S.inCtx, "tap"); src.connect(S.node);
+  var ratio = S.inCtx.sampleRate / 16000, carry = 0, batch = [];
+  S.node.port.onmessage = function (e) {
+    var input = e.data, peak = 0;
+    for (var pos = carry; pos < input.length; pos += ratio) { var v = input[Math.floor(pos)]; peak = Math.max(peak, Math.abs(v)); batch.push(Math.max(-1, Math.min(1, v))); }
+    carry = (carry - input.length) % ratio; if (carry < 0) carry += ratio;
+    S.inLevel = peak;
+    if (!S.micOn) { S.micOn = true; note("mic_on"); }
+    if (batch.length >= 1600) { var pcm = new Int16Array(batch.length); for (var i = 0; i < batch.length; i++) pcm[i] = batch[i] * 32767; batch = []; if (S.ready) send({ realtimeInput: { audio: { data: b64(pcm.buffer), mimeType: "audio/pcm;rate=16000" } } }); }
+  };
+}
+
+async function start() {
+  note("talk_pressed");
+  $("talk").textContent = "Hang up"; $("talk").className = "stop"; setState("Connecting...");
+  S.out = new AudioContext({ sampleRate: 24000 });
+  var cfg = await (await fetch("token", { method: "POST" })).json();
+  if (!cfg.ok) { setState("Could not start: " + cfg.error); return stop(); }
+  S.intro = JSON.stringify({ from: "page", event: "call_started", page: cfg.page, ask: "Greet the person in a few words and ask what to do." });
+  S.ws = new WebSocket(cfg.socketUrl + "?access_token=" + encodeURIComponent(cfg.token));
+  S.ws.binaryType = "arraybuffer";
+  S.ws.onopen = function () { send({ setup: { model: "models/" + cfg.model } }); };
+  S.ws.onmessage = function (e) { var t = typeof e.data === "string" ? e.data : new TextDecoder().decode(e.data); try { onMessage(JSON.parse(t)); } catch (err) { note("bad_message", { error: String(err) }); } };
+  S.ws.onclose = function (e) { note("closed", { code: e.code, reason: e.reason }); setState("Call ended (" + e.code + (e.reason ? ": " + e.reason : "") + ")"); cleanup(); };
+}
+function cleanup() {
+  S.ready = false; hush();
+  if (S.node) S.node.port.postMessage("stop");
+  if (S.stream) S.stream.getTracks().forEach(function (t) { t.stop(); });
+  if (S.inCtx) S.inCtx.close(); S.inCtx = null; S.stream = null; S.node = null;
+  $("talk").textContent = "Talk"; $("talk").className = "";
+}
+function stop() { if (S.ws) S.ws.close(1000); cleanup(); }
+$("talk").onclick = function () { if (S.ws && S.ws.readyState <= 1) stop(); else start(); };
+$("say").onsubmit = function (e) { e.preventDefault(); var t = $("text").value.trim(); if (!t || !S.ready) return; $("text").value = ""; closeRows(); row("you", t); closeRows(); S.sentAt = Date.now(); note("typed", { text: t }); sendText(t); };
+window.__live.start = start; window.__live.say = function (t) { $("text").value = t; $("say").requestSubmit(); };
+
+// Voice bars: Live's voice while it plays, the microphone otherwise.
+(function bars() {
+  var level = S.sources.length ? S.outLevel : S.inLevel;
+  Array.prototype.forEach.call(document.querySelectorAll("#bars i"), function (b, i) { var k = [0.6, 0.85, 1, 0.85, 0.6][i]; b.style.height = Math.max(3, Math.min(22, level * 60 * k)) + "px"; });
+  S.outLevel *= 0.9; requestAnimationFrame(bars);
+})();
+</script>
+</body>
+</html>
