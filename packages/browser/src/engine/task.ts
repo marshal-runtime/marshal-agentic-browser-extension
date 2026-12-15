@@ -15,6 +15,7 @@ import {
   clip,
   describeElement,
   listensFor,
+  maskGoal,
   maskValues,
   unmaskValues,
   type Offer,
@@ -23,6 +24,9 @@ import { valueQuestionsFor, withValue } from './gestures.js';
 import { dragByLook, pointAt, SPOT_INSTRUCTIONS } from './point.js';
 import { SAY, sayOffer } from './say.js';
 import {
+  pruneSteps,
+  startOf,
+  type RecordedStep,
   checkPasses,
   describe as describeForScript,
   findStep,
@@ -379,37 +383,42 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
   /** Saving step screenshots runs beside the decision; finish() waits for them. */
   const saving: Promise<void>[] = [];
   /** The steps this run took, for its site script: each with the page text it acted on, its check filled in later. */
-  const recorded: {
-    step: Omit<ScriptStep, 'expect'>;
-    before: string;
-    expect?: ScriptStep['expect'];
-  }[] = [];
+  const recorded: RecordedStep[] = [];
   /** A step the script format cannot hold (the Dexter pointer) makes the run unsaveable. */
   let unrecordable = false;
   let usedScript: SiteScript | null = null;
+  /** The start address (origin and path) scripts are recorded from and picked by. */
+  let startKey: string | null = input.startUrl ? startOf(input.startUrl) : null;
   /** The page the last decision read: the next one on the same page may read only what changed (pageChange). */
   let lastDecided: { url: string; text: string } | null = null;
   let scriptMiss: string | undefined;
   /** A fresh page fills in the check of the step before it: the path and what it shows that it did not before. */
   const fillExpect = (page: Snapshot): void => {
     const last = recorded.at(-1);
-    if (last && !last.expect)
+    if (last && !last.expect) {
       last.expect = { path: pagePath(page.url), shows: newLines(last.before, page.text, values) };
+      last.after = page.text;
+    }
   };
   const saveScript = (): TaskResult['script'] => {
     if (!deps.scripts || unrecordable || recorded.length === 0 || !home) return undefined;
     if (snapshot) fillExpect(snapshot);
-    const steps: ScriptStep[] = recorded.map((entry) => ({
+    const steps: ScriptStep[] = pruneSteps(recorded).map((entry) => ({
       ...entry.step,
       expect: entry.expect ?? { path: pagePath(snapshot?.url ?? ''), shows: [] },
     }));
+    const start = usedScript?.start ?? startKey;
+    if (!start) return undefined;
+    // The goal may carry a value's text (Live writes it into the goal): a script keeps value names only.
+    const goal = usedScript?.goal ?? maskGoal(input.goal, values);
     const replayed = usedScript !== null && scriptMiss === undefined;
-    const name = usedScript?.name ?? scriptName(input.goal);
+    const name = usedScript?.name ?? scriptName(goal);
     try {
       deps.scripts.save({
         name,
         site: home,
-        goal: usedScript?.goal ?? input.goal,
+        start,
+        goal,
         slots: [...new Set(steps.flatMap((step) => (step.valueName ? [step.valueName] : [])))],
         steps,
         savedAt: new Date().toISOString(),
@@ -741,36 +750,22 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
      * site fits). Each step goes through execute() and must find exactly one matching element and pass its check; a
      * miss leaves the rest to the decision loop below, and the run is saved over the script when it ends done.
      */
-    const replayScript = async (): Promise<TaskResult | null> => {
-      if (!deps.scripts) return null;
-      phase('reading');
-      let page: Snapshot;
-      try {
-        page = await guard(() => deps.target.snapshot());
-      } catch (error) {
-        if (error instanceof Cancelled) throw error;
-        return null;
-      }
-      snapshot = page;
-      home ??= siteOf(page.url);
-      const script = input.script
-        ? deps.scripts.find(input.script)
-        : await pickScript(deps.scripts.forSite(home), page);
-      if (input.script && !script) return finish('blocked', 'script_not_found');
-      if (!script) return null;
+    /** Replays a script from `start`: the task's result, or how many steps it acted before leaving the rest to decisions. */
+    const replayScript = async (
+      script: SiteScript,
+      start: Snapshot,
+    ): Promise<TaskResult | number> => {
+      let page = start;
+      const actedBefore = acted;
       const missing = script.slots.filter((slot) => values[slot] === undefined);
       if (missing.length) {
         scriptMiss = `no value for ${missing.join(', ')}`;
-        return input.script ? finish('needs_input', 'value_not_supplied') : null;
+        return input.script ? finish('needs_input', 'value_not_supplied') : 0;
       }
       usedScript = script;
       for (const [index, step] of script.steps.entries()) {
         if (expired()) return finish('budget', 'time_limit');
-        if (index > 0) {
-          phase('reading');
-          page = await guard(() => deps.target.snapshot());
-          snapshot = page;
-        }
+        // `page` is the snapshot read for the previous step's check: no second read.
         const offers = buildOffers(page, {
           gestures: deps.target.gestures === true,
           values,
@@ -837,11 +832,26 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         outcome: 'ok',
         note: `script ${script.name} left to decisions at ${scriptMiss}`,
       });
-      return null;
+      return acted - actedBefore;
     };
 
-    const replayed = await replayScript();
-    if (replayed) return replayed;
+    // A script named by the caller replays before any decision.
+    if (deps.scripts && input.script) {
+      const named = deps.scripts.find(input.script);
+      if (!named) return finish('blocked', 'script_not_found');
+      phase('reading');
+      const page = await guard(() => deps.target.snapshot());
+      snapshot = page;
+      home ??= siteOf(page.url);
+      const replayed = await replayScript(named, page);
+      if (typeof replayed !== 'number') return replayed;
+    }
+    /**
+     * Otherwise only scripts recorded from this start address are candidates, and with none no pick is asked. With
+     * some, the pick runs beside the first next-action decision: a picked script replays and that decision is dropped.
+     */
+    let picking: Promise<SiteScript | null> | null = null;
+    let pickAsked = !deps.scripts || Boolean(input.script);
 
     for (;;) {
       if (expired()) return finish('budget', 'time_limit');
@@ -860,6 +870,16 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         );
       }
       home ??= siteOf(snapshot.url);
+      startKey ??= startOf(snapshot.url);
+      if (!pickAsked) {
+        pickAsked = true;
+        const candidates = startKey && deps.scripts ? deps.scripts.forStart(startKey) : [];
+        if (candidates.length && startKey) {
+          picking = pickScript(candidates, startKey);
+          // An unawaited pick that fails must not surface as an unhandled rejection.
+          picking.catch(() => undefined);
+        }
+      }
       // A page that moved the tab from a public start into a loopback / LAN / metadata address stops here.
       if (
         home &&
@@ -1007,6 +1027,17 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       const ms = now() - began;
       decisions += 1;
       decisionMs += ms;
+      if (picking) {
+        const pending = picking;
+        picking = null;
+        const picked = await guard(() => pending);
+        if (picked) {
+          const replayed = await replayScript(picked, decided);
+          if (typeof replayed !== 'number') return replayed;
+          // Steps acted: the decision in hand read a page that is gone. None acted: it still holds.
+          if (replayed > 0) continue;
+        }
+      }
       if (deps.target.changedSince?.(decided)) {
         staleInRow += 1;
         pushTrace({
@@ -1323,7 +1354,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
   /** One decision picks the saved script of this site that does the goal, or none (no call when the site has none). */
   async function pickScript(
     scripts: readonly SiteScript[],
-    page: Snapshot,
+    start: string,
   ): Promise<SiteScript | null> {
     if (scripts.length === 0) return null;
     const criteria: Record<string, string> = { none: 'none of these does this goal' };
@@ -1337,10 +1368,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     try {
       const output = await guard(() =>
         deps.decider.judge({
-          state: maskValues(
-            `Goal: ${input.goal}\nPage: ${page.url} (${page.title || 'no title'})`,
-            values,
-          ),
+          state: `Goal: ${maskGoal(input.goal, values)}\nStart page: ${start}`,
           questions: {
             script: {
               type: 'choice',
@@ -1361,7 +1389,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         say: SAY.decide,
         rung: 1,
         ms: now() - began,
-        url: page.url,
+        url: start,
         outcome: 'ok',
         note:
           answer?.type === 'choice'
@@ -1582,7 +1610,7 @@ export function promptOf(
   previous?: { readonly url: string; readonly text: string } | null,
 ): string {
   const head = maskValues(
-    `Goal: ${goal}\nPage: ${snapshot.url} (${snapshot.title || 'no title'})\n` +
+    `Goal: ${maskGoal(goal, values)}\nPage: ${snapshot.url} (${snapshot.title || 'no title'})\n` +
       `Actions so far:\n${
         history.length
           ? history
