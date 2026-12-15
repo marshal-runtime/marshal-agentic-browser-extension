@@ -8,9 +8,9 @@ export interface SpeedConfiguration {
   readonly valuePointers?: boolean;
   /** Start the want.data extract beside a decision that is likely the last (default true). */
   readonly speculativeExtract?: boolean;
-  /** Ask each next_action a second time with the list reversed; a pick the two orders disagree on is a near-tie (default true). */
+  /** Ask each next_action a second time with the list reversed; a pick the two orders disagree on is a near-tie (default false). */
   readonly orderCheck?: boolean;
-  /** Write out an ordered run of single-button presses with one schema answer and replay it (default true). */
+  /** Write out an ordered run of single-button presses with one schema answer and replay it (default false). */
   readonly orderedRun?: boolean;
 }
 

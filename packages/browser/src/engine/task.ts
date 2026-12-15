@@ -196,16 +196,17 @@ export interface EngineSettings {
   /** Start the want.data extract beside a decision that is likely the last one, instead of after it. */
   readonly speculativeExtract: boolean;
   /**
-   * Every decision's next_action is asked a second time, beside it, with the page actions and the element lines in
-   * reverse order. A page action both orders pick is taken as before. Two different picks are a near-tie decided by
-   * where an option is listed, not by the page: it is taken only when one same_effect question says the two do the same
-   * thing; otherwise it is not pressed (see the gate in the step loop).
+   * Off by default (built and measured, not proven on the default models). When on, every decision's next_action is
+   * asked a second time, beside it, with the page actions and the element lines in reverse order. A page action both
+   * orders pick is taken as before. Two different picks are a near-tie decided by where an option is listed, not by the
+   * page: it is taken only when one same_effect question says the two do the same thing; otherwise it is not pressed.
    */
   readonly orderCheck: boolean;
   /**
-   * The decision also asks whether the rest of the goal is an ordered run of presses on single buttons (a number on a
-   * keypad). When it is, one schema answer writes the presses out and they are replayed like a plan: each re-found on a
-   * fresh snapshot and sent through the same guards.
+   * Off by default (built and measured, not proven on the default models; its trigger question was worded on the one
+   * Calculator case). When on, the decision also asks whether the rest of the goal is an ordered run of presses on
+   * single buttons; when it is, one schema answer writes the presses out and they are replayed like a plan, each
+   * re-found on a fresh snapshot and sent through the same guards, and without a written run the task stops.
    */
   readonly orderedRun: boolean;
 }
@@ -227,8 +228,11 @@ export const DEFAULT_SETTINGS: EngineSettings = {
   planLength: PLAN_MAX,
   valuePointers: true,
   speculativeExtract: true,
-  orderCheck: true,
-  orderedRun: true,
+  // Both built and measured, off until proven on the default models (T9 review, 2026-12-15): the order check added a
+  // second request per decision (+63% input tokens, the step waits for the slower one) and changed nothing on the
+  // 14-task bench; ordered_run is triggered by a question worded on the one Calculator case.
+  orderCheck: false,
+  orderedRun: false,
 };
 
 export interface EngineDeps {

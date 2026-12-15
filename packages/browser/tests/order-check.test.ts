@@ -15,7 +15,14 @@ function run(
   settings: Partial<EngineSettings> = {},
 ): ReturnType<typeof runTask> {
   return runTask(
-    { target, decider, saveShot, sleep: () => Promise.resolve(), settings },
+    // Both are off by default: these tests turn them on.
+    {
+      target,
+      decider,
+      saveShot,
+      sleep: () => Promise.resolve(),
+      settings: { orderCheck: true, orderedRun: true, ...settings },
+    },
     { goal: 'Calculate 12 times 7.', vision: false },
   );
 }
