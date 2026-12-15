@@ -51,6 +51,8 @@ export interface ScriptStep {
 export interface SiteScript {
   readonly name: string;
   readonly site: string;
+  /** The start address it was recorded from (origin and path, engine/scripts.ts startOf): only a task starting there picks it. */
+  readonly start: string;
   readonly goal: string;
   /** The caller values the script types, by name. */
   readonly slots: readonly string[];
@@ -72,6 +74,47 @@ function pathOf(href: string | undefined): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** A start address as scripts compare it: origin and path, no query or fragment. */
+export function startOf(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+/** A step as a run recorded it: the page text before it and, once the next page is read, after it. */
+export interface RecordedStep {
+  step: Omit<ScriptStep, 'expect'>;
+  before: string;
+  after?: string;
+  expect?: ScriptStep['expect'];
+}
+
+const sameStep = (a: Omit<ScriptStep, 'expect'>, b: Omit<ScriptStep, 'expect'>): boolean =>
+  a.kind === b.kind &&
+  a.valueName === b.valueName &&
+  a.optionValue === b.optionValue &&
+  a.value === b.value &&
+  JSON.stringify(a.element ?? null) === JSON.stringify(b.element ?? null);
+
+/**
+ * The steps worth saving: a step after which the page text did not change and that the run then did again is left out
+ * (the later one is kept). A step that changed nothing and was never repeated stays: the page may hold state the text
+ * does not show.
+ */
+export function pruneSteps<T extends RecordedStep>(recorded: readonly T[]): T[] {
+  return recorded.filter(
+    (entry, index) =>
+      !(
+        entry.after !== undefined &&
+        entry.after === entry.before &&
+        recorded.slice(index + 1).some((later) => sameStep(later.step, entry.step))
+      ),
+  );
 }
 
 export function pagePath(url: string): string {
@@ -174,6 +217,14 @@ export function scriptName(goal: string): string {
   return `${words.join('-') || 'script'}-${hash}`;
 }
 
+function siteOfStart(start: string): string | null {
+  try {
+    return new URL(start).hostname;
+  } catch {
+    return null;
+  }
+}
+
 /** Scripts on disk, one JSON file per site. */
 export class ScriptStore {
   constructor(private readonly dir: string = SCRIPTS_DIR) {}
@@ -190,6 +241,12 @@ export class ScriptStore {
     } catch {
       return [];
     }
+  }
+
+  /** The scripts recorded from this start address (origin and path). */
+  forStart(start: string): SiteScript[] {
+    const site = siteOfStart(start);
+    return this.forSite(site).filter((script) => script.start === start);
   }
 
   find(name: string): SiteScript | undefined {
