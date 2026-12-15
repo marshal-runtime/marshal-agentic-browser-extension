@@ -1,0 +1,17 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Board</title><style>
+body{font-family:-apple-system,Helvetica,Arial,sans-serif;margin:0;background:#f5f6f8;color:#222}
+header{background:#1f2937;color:#fff;padding:14px 24px;font-size:18px}
+main{padding:24px}
+.card{background:#fff;border:1px solid #ddd;border-radius:8px;padding:16px;margin:0 16px 16px 0;display:inline-block;vertical-align:top}
+button{font-size:14px;padding:6px 14px;border-radius:6px;border:1px solid #999;background:#fff;cursor:pointer}
+.col{display:inline-block;vertical-align:top;width:260px;min-height:420px;background:#e5e7eb;border-radius:8px;margin-right:16px;padding:8px}.col h3{margin:4px 8px}.it{background:#fff;border-radius:6px;padding:12px;margin:8px;box-shadow:0 1px 2px #0003;cursor:grab;user-select:none}</style></head><body><script>
+const RUN=new URLSearchParams(location.search).get('run')||'none';
+const TASK=location.pathname.split('/').pop().replace('.html','');
+window.__result={ok:false,detail:'not done'};
+function report(ok,detail){window.__result={ok,detail};let b=document.getElementById('__status');if(!b){b=document.createElement('div');b.id='__status';b.style.cssText='position:fixed;left:0;right:0;bottom:0;background:#111827;color:#fff;padding:10px 24px;font-size:15px';document.body.appendChild(b)}b.textContent='Last action: '+detail;fetch('/report',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({run:RUN,task:TASK,ok,detail,t:Date.now()})}).catch(()=>{});}
+</script><header>Tasks board</header><main>
+<div class=col data-col="To do"><h3>To do</h3><div class=it>Lamp</div><div class=it>Candle</div><div class=it>Vase</div></div><div class=col data-col="Doing"><h3>Doing</h3><div class=it>Rug</div></div><div class=col data-col="Done"><h3>Done</h3></div></main>
+<script>let d=null,ox,oy;document.querySelectorAll('.it').forEach(el=>{el.addEventListener('pointerdown',e=>{d=el;const r=el.getBoundingClientRect();ox=e.clientX-r.left;oy=e.clientY-r.top;el.style.position='fixed';el.style.width=r.width-24+'px';el.style.left=r.left+'px';el.style.top=r.top+'px';el.style.zIndex=9;el.setPointerCapture(e.pointerId)});
+el.addEventListener('pointermove',e=>{if(d===el){el.style.left=e.clientX-ox+'px';el.style.top=e.clientY-oy+'px'}});
+el.addEventListener('pointerup',e=>{if(d!==el)return;d=null;el.style.display='none';const tgt=document.elementFromPoint(e.clientX,e.clientY);el.style.display='';const col=tgt&&tgt.closest('.col');el.style.position='';el.style.left=el.style.top='';el.style.width='';el.style.zIndex='';if(col)col.appendChild(el);
+const cand=[...document.querySelectorAll('.it')].find(x=>x.textContent==='Candle');report(cand.closest('.col').dataset.col==='Done','Candle in '+cand.closest('.col').dataset.col)})})</script><div id="__status" style="position:fixed;left:0;right:0;bottom:0;background:#111827;color:#fff;padding:10px 24px;font-size:15px">Last action: none</div></body></html>

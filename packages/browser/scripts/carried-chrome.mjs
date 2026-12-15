@@ -85,8 +85,11 @@ function openCdp(url) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Starts Chrome for Testing, headless, in a new temporary profile with `folder` loaded unpacked (and nothing else). */
-export async function launchThrowawayChrome(binary, folder) {
+/**
+ * Starts Chrome for Testing, headless, in a new temporary profile with `folder` loaded unpacked (and nothing else).
+ * `windowSize` ("1280,900") sizes the window its tabs open in; headless Chrome's own default is narrower.
+ */
+export async function launchThrowawayChrome(binary, folder, { windowSize } = {}) {
   if (!TESTING.test(binary)) throw new Error(`${binary} is not Chrome for Testing`);
   const profile = mkdtempSync(path.join(os.tmpdir(), 'mb-cft-profile-'));
   const child = spawn(
@@ -101,6 +104,7 @@ export async function launchThrowawayChrome(binary, folder) {
       '--no-default-browser-check',
       '--use-mock-keychain',
       '--password-store=basic',
+      ...(windowSize ? [`--window-size=${windowSize}`] : []),
       'about:blank',
     ],
     { stdio: 'ignore' },

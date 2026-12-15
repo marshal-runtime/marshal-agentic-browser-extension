@@ -4,7 +4,7 @@
  * the backend-private `node`), a 3x3 `where`, a `box`, and the secret flag the code guards read. Pure, so tests need no
  * browser.
  */
-import type { Snapshot, SnapshotElement } from '../target.js';
+import type { Gesture, Snapshot, SnapshotElement } from '../target.js';
 import type { BridgeElement, BridgeSnapshot } from './bridge.js';
 
 const FILL_ROLES: ReadonlySet<string> = new Set(['textbox', 'searchbox']);
@@ -23,6 +23,14 @@ const TEXT_INPUT_TYPES: ReadonlySet<string> = new Set([
   'month',
   'week',
   'time',
+]);
+
+const GESTURES: ReadonlySet<string> = new Set<Gesture>([
+  'click',
+  'dblclick',
+  'contextmenu',
+  'hover',
+  'drag',
 ]);
 
 /** The bridge's own default viewport when it reports none. */
@@ -95,6 +103,8 @@ function toElement(item: BridgeElement, ref: string, w: number, h: number): Snap
   const label = (item.name ?? '').trim() || (item.placeholder ?? '').trim();
   const cx = x + bw / 2;
   const cy = y + bh / 2;
+  const gestures = gesturesOf(item);
+  const range = rangeOf(item);
   return {
     ref,
     node: item.ref,
@@ -113,7 +123,27 @@ function toElement(item: BridgeElement, ref: string, w: number, h: number): Snap
     ...(offscreen ? { offscreen: true } : {}),
     where: cy < 0 ? 'above' : cy >= h ? 'below' : regionOf(cx, cy, w, h),
     box: [x, y, bw, bh],
+    ...(gestures ? { gestures } : {}),
+    ...(range ? { range } : {}),
   };
+}
+
+/** The gestures the extension read (gestures.js), kept to the names the engine knows, as to-snapshot.ts keeps them. */
+function gesturesOf(item: BridgeElement): readonly Gesture[] | undefined {
+  if (!Array.isArray(item.gestures)) return undefined;
+  const list = (item.gestures as readonly unknown[]).filter(
+    (gesture): gesture is Gesture => typeof gesture === 'string' && GESTURES.has(gesture),
+  );
+  return list.length ? [...new Set(list)] : undefined;
+}
+
+function rangeOf(item: BridgeElement): SnapshotElement['range'] {
+  const range = item.range;
+  if (!range) return undefined;
+  const { min, max, step, now } = range;
+  if (![min, max, step, now].every((value) => typeof value === 'number' && Number.isFinite(value)))
+    return undefined;
+  return { min: Number(min), max: Number(max), step: Number(step), now: Number(now) };
 }
 
 /** The managed snapshot's 3x3 region names (page/snapshot-script.ts `regionOf`). */

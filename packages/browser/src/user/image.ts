@@ -283,7 +283,7 @@ function fillRect(
   }
 }
 
-/** A 5x7 pixel font for what a ref is made of: `e` and the digits. */
+/** A 5x7 pixel font: refs (`e` and digits), grid cell names (A-Z and digits) and the held-drag tag. */
 const GLYPH_W = 5;
 const GLYPH_H = 7;
 const GLYPHS: Readonly<Record<string, readonly string[]>> = {
@@ -298,6 +298,40 @@ const GLYPHS: Readonly<Record<string, readonly string[]>> = {
   '7': ['#####', '....#', '...#.', '..#..', '.#...', '.#...', '.#...'],
   '8': ['.###.', '#...#', '#...#', '.###.', '#...#', '#...#', '.###.'],
   '9': ['.###.', '#...#', '#...#', '.####', '....#', '...#.', '.##..'],
+  A: ['.###.', '#...#', '#...#', '#####', '#...#', '#...#', '#...#'],
+  B: ['####.', '#...#', '#...#', '####.', '#...#', '#...#', '####.'],
+  C: ['.###.', '#...#', '#....', '#....', '#....', '#...#', '.###.'],
+  D: ['###..', '#..#.', '#...#', '#...#', '#...#', '#..#.', '###..'],
+  E: ['#####', '#....', '#....', '####.', '#....', '#....', '#####'],
+  F: ['#####', '#....', '#....', '####.', '#....', '#....', '#....'],
+  G: ['.###.', '#...#', '#....', '#.###', '#...#', '#...#', '.####'],
+  H: ['#...#', '#...#', '#...#', '#####', '#...#', '#...#', '#...#'],
+  I: ['.###.', '..#..', '..#..', '..#..', '..#..', '..#..', '.###.'],
+  J: ['..###', '...#.', '...#.', '...#.', '...#.', '#..#.', '.##..'],
+  K: ['#...#', '#..#.', '#.#..', '##...', '#.#..', '#..#.', '#...#'],
+  L: ['#....', '#....', '#....', '#....', '#....', '#....', '#####'],
+  M: ['#...#', '##.##', '#.#.#', '#.#.#', '#...#', '#...#', '#...#'],
+  N: ['#...#', '#...#', '##..#', '#.#.#', '#..##', '#...#', '#...#'],
+  O: ['.###.', '#...#', '#...#', '#...#', '#...#', '#...#', '.###.'],
+  P: ['####.', '#...#', '#...#', '####.', '#....', '#....', '#....'],
+  Q: ['.###.', '#...#', '#...#', '#...#', '#.#.#', '#..#.', '.##.#'],
+  R: ['####.', '#...#', '#...#', '####.', '#.#..', '#..#.', '#...#'],
+  S: ['.####', '#....', '#....', '.###.', '....#', '....#', '####.'],
+  T: ['#####', '..#..', '..#..', '..#..', '..#..', '..#..', '..#..'],
+  U: ['#...#', '#...#', '#...#', '#...#', '#...#', '#...#', '.###.'],
+  V: ['#...#', '#...#', '#...#', '#...#', '#...#', '.#.#.', '..#..'],
+  W: ['#...#', '#...#', '#...#', '#.#.#', '#.#.#', '#.#.#', '.#.#.'],
+  X: ['#...#', '#...#', '.#.#.', '..#..', '.#.#.', '#...#', '#...#'],
+  Y: ['#...#', '#...#', '.#.#.', '..#..', '..#..', '..#..', '..#..'],
+  Z: ['#####', '....#', '...#.', '..#..', '.#...', '#....', '#####'],
+  h: ['#....', '#....', '#.##.', '##..#', '#...#', '#...#', '#...#'],
+  l: ['.##..', '..#..', '..#..', '..#..', '..#..', '..#..', '.###.'],
+  d: ['....#', '....#', '.##.#', '#..##', '#...#', '#...#', '.####'],
+  i: ['..#..', '.....', '.##..', '..#..', '..#..', '..#..', '.###.'],
+  t: ['.#...', '.#...', '###..', '.#...', '.#...', '.#..#', '..##.'],
+  m: ['.....', '.....', '##.#.', '#.#.#', '#.#.#', '#...#', '#...#'],
+  r: ['.....', '.....', '#.##.', '##..#', '#....', '#....', '#....'],
+  ' ': ['.....', '.....', '.....', '.....', '.....', '.....', '.....'],
 };
 
 function textWidth(text: string): number {
@@ -312,7 +346,7 @@ function drawText(
   size: number,
   color: readonly [number, number, number],
 ): void {
-  // Refs are ASCII (e and digits), so indexing by UTF-16 unit is exact.
+  // Everything drawn is ASCII (refs, cell names, the held tag), so indexing by UTF-16 unit is exact.
   for (let index = 0; index < text.length; index += 1) {
     const glyph = GLYPHS[text.charAt(index)];
     if (!glyph) continue;
@@ -330,4 +364,115 @@ function drawText(
       }
     });
   }
+}
+
+/**
+ * The region [x, y, w, h] (image pixels) as an image of its own, exactly w x h: what lies outside the image is white, so
+ * a grid over a region that leaves the viewport keeps its cells where the engine computes them.
+ */
+export function crop(image: Rgba, x: number, y: number, w: number, h: number): Rgba {
+  const left = Math.round(x);
+  const top = Math.round(y);
+  const width = Math.max(1, Math.round(w));
+  const height = Math.max(1, Math.round(h));
+  const out = new Uint8Array(width * height * 4).fill(255);
+  const fromX = Math.max(0, left);
+  const toX = Math.min(image.width, left + width);
+  if (toX > fromX)
+    for (let row = 0; row < height; row += 1) {
+      const sourceY = top + row;
+      if (sourceY < 0 || sourceY >= image.height) continue;
+      const from = (sourceY * image.width + fromX) * 4;
+      out.set(
+        image.data.subarray(from, from + (toX - fromX) * 4),
+        (row * width + (fromX - left)) * 4,
+      );
+    }
+  return { width, height, data: out };
+}
+
+/** Resized to width x height: area average when it shrinks (scaleTo), bilinear when it grows. */
+export function resize(image: Rgba, width: number, height: number): Rgba {
+  if (width === image.width && height === image.height) return image;
+  if (width <= image.width && height <= image.height) {
+    const shrunk = scaleTo(image, width);
+    if (shrunk.height === height) return shrunk;
+    image = shrunk;
+  }
+  const out = new Uint8Array(width * height * 4);
+  const sx = image.width / width;
+  const sy = image.height / height;
+  for (let y = 0; y < height; y += 1) {
+    const fy = Math.max(0, (y + 0.5) * sy - 0.5);
+    const y0 = Math.min(image.height - 1, Math.floor(fy));
+    const y1 = Math.min(image.height - 1, y0 + 1);
+    const wy = fy - y0;
+    for (let x = 0; x < width; x += 1) {
+      const fx = Math.max(0, (x + 0.5) * sx - 0.5);
+      const x0 = Math.min(image.width - 1, Math.floor(fx));
+      const x1 = Math.min(image.width - 1, x0 + 1);
+      const wx = fx - x0;
+      for (let c = 0; c < 4; c += 1) {
+        const at = (px: number, py: number): number =>
+          image.data[(py * image.width + px) * 4 + c] ?? 0;
+        const top = at(x0, y0) * (1 - wx) + at(x1, y0) * wx;
+        const bottom = at(x0, y1) * (1 - wx) + at(x1, y1) * wx;
+        out[(y * width + x) * 4 + c] = top * (1 - wy) + bottom * wy;
+      }
+    }
+  }
+  return { width, height, data: out };
+}
+
+/**
+ * The pointing grid over the whole image (engine/point.ts reads it): `cols` x `rows` cells with a dark and a light line
+ * on each border and the cell's name (rows A, B, ... from the top, columns 1, 2, ... from the left) on a white tag in its
+ * top-left corner, as drawGridScript draws it in a managed page.
+ */
+export function drawGrid(image: Rgba, cols: number, rows: number): void {
+  const cw = image.width / cols;
+  const ch = image.height / rows;
+  for (let col = 0; col <= cols; col += 1) {
+    const x = Math.min(image.width - 1, Math.round(col * cw));
+    fillRect(image, x, 0, 1, image.height, [40, 40, 40]);
+    fillRect(image, x + 1, 0, 1, image.height, [235, 235, 235]);
+  }
+  for (let row = 0; row <= rows; row += 1) {
+    const y = Math.min(image.height - 1, Math.round(row * ch));
+    fillRect(image, 0, y, image.width, 1, [40, 40, 40]);
+    fillRect(image, 0, y + 1, image.width, 1, [235, 235, 235]);
+  }
+  const size = Math.min(cw, ch) >= 48 ? 2 : 1;
+  for (let row = 0; row < rows; row += 1)
+    for (let col = 0; col < cols; col += 1) {
+      const name = `${String.fromCharCode(65 + row)}${String(col + 1)}`;
+      const x = Math.round(col * cw) + 2;
+      const y = Math.round(row * ch) + 2;
+      fillRect(image, x, y, (textWidth(name) + 2) * size, (GLYPH_H + 2) * size, [255, 255, 255]);
+      drawText(image, name, x + size, y + size, size, [0, 0, 0]);
+    }
+}
+
+/**
+ * A held drag's pointer at (x, y) image pixels: a red ring with a white edge and a "held item here" tag beside it, as
+ * drawPointerScript draws it in a managed page. `scale` maps CSS pixels to image pixels.
+ */
+export function drawRing(image: Rgba, x: number, y: number, scale: number): void {
+  const outer = 14 * scale;
+  const inner = outer - 3 * scale;
+  const edge = outer + 2 * scale;
+  for (let py = Math.floor(y - edge); py <= Math.ceil(y + edge); py += 1)
+    for (let px = Math.floor(x - edge); px <= Math.ceil(x + edge); px += 1) {
+      if (px < 0 || py < 0 || px >= image.width || py >= image.height) continue;
+      const distance = Math.hypot(px - x, py - y);
+      if (distance > edge) continue;
+      if (distance >= inner && distance <= outer) fillRect(image, px, py, 1, 1, [0xee, 0, 0]);
+      else if (distance > outer) fillRect(image, px, py, 1, 1, [255, 255, 255]);
+    }
+  const text = 'held item here';
+  const size = Math.max(1, Math.round(1.4 * scale));
+  const tagX = Math.round(x + 16 * scale);
+  const tagY = Math.round(y - 8 * scale);
+  fillRect(image, tagX, tagY, (textWidth(text) + 2) * size, (GLYPH_H + 2) * size, [0xee, 0, 0]);
+  drawText(image, text, tagX + size, tagY + size, size, [255, 255, 255]);
 }

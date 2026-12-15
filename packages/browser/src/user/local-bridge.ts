@@ -17,7 +17,13 @@ import { mkdirSync, writeFileSync } from 'fs';
 import http from 'http';
 import os from 'node:os';
 import path from 'node:path';
-import { BridgeError, codeOf, type BridgeClient, type BridgeStatus } from './bridge.js';
+import {
+  BRIDGE_GESTURE_VERBS,
+  BridgeError,
+  codeOf,
+  type BridgeClient,
+  type BridgeStatus,
+} from './bridge.js';
 import type { CarriedExtension } from './status.js';
 import { EXTENSION_ID } from './extension-id.js';
 import { HEALTH_SERVICE, startWsServer, type WsConnection } from './ws-server.js';
@@ -329,7 +335,20 @@ const VERBS: Readonly<Record<string, { readonly method: string; readonly timeout
   'browserbridge.wait': { method: 'wait', timeoutMs: 65_000 },
   // browser.live's text marker only: UserTab.markText sends the fixed script of src/page/mark-text.ts, never caller code.
   'browserbridge.markText': { method: 'evaluate' },
+  // Gestures through chrome.debugger on the tab (chrome-extension/gestures.js); sent only to an extension whose hello
+  // lists the verb. A slider walked key by key and a drag in steps take longer than a click.
+  'browserbridge.hover': { method: 'hover' },
+  'browserbridge.dblclick': { method: 'dblclick' },
+  'browserbridge.contextmenu': { method: 'contextmenu' },
+  'browserbridge.clickAt': { method: 'clickAt' },
+  'browserbridge.drag': { method: 'drag', timeoutMs: 45_000 },
+  'browserbridge.dragMove': { method: 'dragMove', timeoutMs: 45_000 },
+  'browserbridge.dragCancel': { method: 'dragCancel' },
+  'browserbridge.setValue': { method: 'setValue', timeoutMs: 60_000 },
+  'browserbridge.pointerAt': { method: 'pointerAt' },
 };
+
+const GESTURE_METHODS: ReadonlySet<string> = new Set(BRIDGE_GESTURE_VERBS);
 
 /**
  * A `BridgeClient` over the carried bridge, answering in the same shapes the old extension's capabilities did, so the
@@ -355,6 +374,15 @@ export function createLocalBridgeClient(
         throw new BridgeError('unsupported', `${name} is not offered by the carried bridge`);
       if (input['tabId'] !== undefined && !Number.isInteger(input['tabId']))
         throw new BridgeError('failed', `${name}: tabId must be an integer`, 'invalid-request');
+      // An extension older than the gesture verbs lists none in its hello: refuse here, never send it a verb it lacks.
+      if (GESTURE_METHODS.has(verb.method)) {
+        const listed = bridge.status().browser?.hello?.capabilities;
+        if (!Array.isArray(listed) || !listed.includes(verb.method))
+          throw new BridgeError(
+            'unsupported',
+            `${name}: the connected Marley extension does not offer ${verb.method} (an older build)`,
+          );
+      }
       if (verb.method === 'tabs.open' || verb.method === 'tabs.navigate') {
         const url = String(input['url']);
         const history =

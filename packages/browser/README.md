@@ -26,7 +26,7 @@ input). A kind or operation a backend cannot do answers `status: "unsupported_on
 | Operation                                                                          | managed                                                                                                        | user (person's Chrome)                                                              | app         |
 | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ----------- |
 | `press`                                                                            | yes; Backspace/Delete/Space refused while a secret field has focus                                             | yes (`browserbridge.key`); those keys refused while the page shows any secret field | unsupported |
-| `hover`, `upload`                                                                  | yes                                                                                                            | unsupported                                                                         | unsupported |
+| `hover`, `upload`                                                                  | yes                                                                                                            | `hover` with an extension that offers gestures (below); `upload` unsupported        | unsupported |
 | `forward`, `reload`                                                                | yes                                                                                                            | yes (`tabs.navigate`)                                                               | unsupported |
 | `wait {text, textGone, urlIncludes, timeoutMs}`                                    | yes                                                                                                            | yes                                                                                 | yes         |
 | `read {format: text}` / `{format: html}`                                           | both                                                                                                           | text only                                                                           | text only   |
@@ -165,7 +165,16 @@ The managed backend does mouse gestures with CDP mouse and key events (never the
 click: `double_click`, `right_click`, `hover`, `click_at` (a viewport point), `drag` (to an element or a point;
 `hold` keeps the button down, `drag_move` moves or releases it; an HTML drag is intercepted with
 `Input.setInterceptDrags` and finished with drag events) and `set_value` (a range input or role=slider, by its arrow
-keys, a far range value first clicked near its spot). The user and app backends answer `unsupported_on_backend` for now.
+keys, a far range value first clicked near its spot). The app backend answers `unsupported_on_backend`.
+
+The user backend (the person's own Chrome) does the same kinds through the Marley extension's chrome.debugger verbs
+(`hover`, `dblclick`, `contextmenu`, `clickAt`, `drag` with `hold`, `dragMove`, `dragCancel`, `setValue`,
+`pointerAt`; chrome-extension/gestures.js): CDP mouse events in that background tab, never the person's pointer, while
+Chrome shows its "is being debugged" bar. Its snapshot then carries `gestures` and `range` per element, and the grid and
+the held-drag ring are drawn on the picture, never on the person's page. Whether gestures are offered is decided once,
+from the verbs the extension lists in its hello when it connects: an older build lists none, so every gesture kind is
+`unsupported_on_backend` without a call. A secret field is refused for every ref verb (in the tab and again in the
+extension), and a held drag is cancelled on release, on close, when the bridge disconnects and when the tab closes.
 
 The page reader lists what a page answers to even without a role: before each snapshot the tab reads every listener in
 the document with one `DOMDebugger.getEventListeners` call (1-6 ms on the fixtures) and hands the snapshot script the

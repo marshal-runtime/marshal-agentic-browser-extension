@@ -1,0 +1,13 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Store</title><style>
+body{font-family:-apple-system,Helvetica,Arial,sans-serif;margin:0;background:#f5f6f8;color:#222}
+header{background:#1f2937;color:#fff;padding:14px 24px;font-size:18px}
+main{padding:24px}
+.card{background:#fff;border:1px solid #ddd;border-radius:8px;padding:16px;margin:0 16px 16px 0;display:inline-block;vertical-align:top}
+button{font-size:14px;padding:6px 14px;border-radius:6px;border:1px solid #999;background:#fff;cursor:pointer}
+nav{background:#fff;border-bottom:1px solid #ddd;padding:0 24px}nav>div{display:inline-block;position:relative;padding:14px 18px;cursor:default}.sub{display:none;position:absolute;top:46px;left:0;background:#fff;border:1px solid #ccc;min-width:180px;box-shadow:0 4px 12px #0002}.sub div{padding:9px 14px;cursor:pointer}.sub div:hover{background:#eef}</style></head><body><script>
+const RUN=new URLSearchParams(location.search).get('run')||'none';
+const TASK=location.pathname.split('/').pop().replace('.html','');
+window.__result={ok:false,detail:'not done'};
+function report(ok,detail){window.__result={ok,detail};let b=document.getElementById('__status');if(!b){b=document.createElement('div');b.id='__status';b.style.cssText='position:fixed;left:0;right:0;bottom:0;background:#111827;color:#fff;padding:10px 24px;font-size:15px';document.body.appendChild(b)}b.textContent='Last action: '+detail;fetch('/report',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({run:RUN,task:TASK,ok,detail,t:Date.now()})}).catch(()=>{});}
+</script><header>Electro Store</header><nav><div class=top>Home</div><div class=top>Products<div class=sub><div onclick="report(this.textContent==='Laptops',this.textContent)">Phones</div><div onclick="report(this.textContent==='Laptops',this.textContent)">Laptops</div><div onclick="report(this.textContent==='Laptops',this.textContent)">Tablets</div><div onclick="report(this.textContent==='Laptops',this.textContent)">Cameras</div></div></div><div class=top>Support</div><div class=top>About</div></nav><main><p>Welcome.</p></main>
+<script>document.querySelectorAll('.top').forEach(t=>{const s=t.querySelector('.sub');if(!s)return;t.addEventListener('mouseenter',()=>s.style.display='block');t.addEventListener('mouseleave',()=>s.style.display='none')})</script><div id="__status" style="position:fixed;left:0;right:0;bottom:0;background:#111827;color:#fff;padding:10px 24px;font-size:15px">Last action: none</div></body></html>
