@@ -29,6 +29,7 @@ import {
   type Snapshot,
   type SnapshotElement,
   type Target,
+  type TargetAction,
 } from '../target.js';
 
 export type TaskStatus =
@@ -189,6 +190,13 @@ export interface EngineDeps {
   readonly onTrace?: (step: TraceStep) => void;
   /** What the engine is doing now, for a live view. */
   readonly onPhase?: (phase: TaskPhase, say?: string) => void;
+  /**
+   * The mouse model (src/hands): plays one short instruction as real mouse gestures in the tab. When set, the decision
+   * is offered `pointer` for what no listed element covers (drag, hover, right-click, double-click, a canvas).
+   */
+  readonly hands?: (instruction: string, end?: PointerEnd) => Promise<ActOutcome>;
+  /** The model asked for the pointer instruction when the host's default schema model fails (configuration pointerModel). */
+  readonly pointerModel?: string;
 }
 
 export type TaskPhase = 'navigating' | 'reading' | 'deciding' | 'acting' | 'waiting' | 'extracting';
@@ -242,6 +250,18 @@ const NEEDS_OWNER_INSTRUCTIONS =
 const PAGE_READY_INSTRUCTIONS =
   'Has the page finished loading (it is not blank and not showing only a spinner or skeleton placeholders)?';
 
+const POINTER_QUESTION =
+  'A mouse model will do the next step toward the goal on this page. Write its ONE instruction: start with the gesture (Click, Double-click, Right-click, Drag, Hover over, Scroll), then name the target by its visible text in double quotes, with its kind and where it is (e.g. Click the "Apply" button in the "Filters" panel). One target only. For a drag name the item and where it goes; for a slider name the value (Drag the "Price" slider to $200); to scroll, name the text that should become visible. Use what the screenshot shows, not element refs. The mouse model does the gesture the words suggest: for an item in a menu that is already open, say "in the open menu", never "context menu" or "right-click menu" (those make it right-click again). No final period. Also say when the gesture ends: release when it is over as soon as the mouse button comes up (a single click or right-click), status when the mouse model must keep going until the result shows (double-click, drag, slider, hover, scroll).';
+const POINTER_SCHEMA = {
+  type: 'object',
+  properties: {
+    instruction: { type: 'string' },
+    end: { type: 'string', enum: ['release', 'status'] },
+  },
+  required: ['instruction', 'end'],
+  additionalProperties: false,
+} as const;
+
 const PROMPT_TEXT = 2500;
 const PROMPT_MAX = 9000;
 const RESULT_TEXT = 20_000;
@@ -250,6 +270,9 @@ const STOP_CHOICES: ReadonlySet<string> = new Set(['done', 'blocked', 'need_valu
 /** Picks that leave the page's state as it is: with a high goal_met they end the task rather than run. */
 const STILL_CHOICES: ReadonlySet<string> = new Set(['done', 'wait', 'scroll_down', 'scroll_up']);
 const MAX_WAITS_IN_ROW = 2;
+
+/** When a pointer gesture is over: at the button release, or when the mouse model says the result shows. */
+export type PointerEnd = 'release' | 'status';
 
 export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskResult> {
   const settings: EngineSettings = {
@@ -455,7 +478,8 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
           ),
         };
       }
-      const action = actionOf(offer, values);
+      const action: TargetAction | null =
+        offer.kind === 'pointer' ? { kind: 'wait', ms: 0 } : actionOf(offer, values);
       if (!action) {
         record('stop', 'the chosen action cannot be made');
         return { stop: await finish('blocked', 'action_unavailable') };
@@ -468,8 +492,18 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       }
       if (expired()) return { stop: await finish('budget', 'time_limit') };
       // The last point a cancel stops the task before it acts; a dispatched action runs to its end.
+      let instruction = '';
+      let end: PointerEnd | undefined;
+      if (offer.kind === 'pointer') {
+        phase('deciding', sayOffer(offer));
+        ({ instruction, end } = await guard(() => pointerInstruction(page)));
+      }
       phase('acting', sayOffer(offer));
-      const { value: outcome, ms: actMs } = await timed(() => deps.target.act(action));
+      const { value: outcome, ms: actMs } = await timed(() =>
+        offer.kind === 'pointer' && deps.hands
+          ? deps.hands(instruction, end)
+          : deps.target.act(action),
+      );
       if (signal?.aborted) {
         acted += 1;
         record(outcome.ok ? 'ok' : 'failed', 'cancelled after this action', actMs);
@@ -480,7 +514,11 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       firstPick = null;
       missingRetried = false;
       if (outcome.navigated) navigated = true;
-      const label = offer.element?.label ? ` "${clip(offer.element.label, 50)}"` : '';
+      const label = instruction
+        ? ` "${clip(instruction, 90)}"`
+        : offer.element?.label
+          ? ` "${clip(offer.element.label, 50)}"`
+          : '';
       if (!outcome.ok && outcome.needsRealInput) {
         record('stop', `needs real keyboard/mouse input: ${outcome.error ?? ''}`, actMs);
         return {
@@ -503,7 +541,8 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       if (offer.kind === 'type') lastTyped = offer.element?.ref ?? null;
       else if (offer.kind === 'submit') lastTyped = null;
       const inputNote = outcome.realInput ? 'used real keyboard/mouse input' : undefined;
-      record('ok', [note, inputNote].filter(Boolean).join('; ') || undefined, actMs);
+      const pointerNote = instruction ? `mouse: ${clip(instruction, 120)}` : undefined;
+      record('ok', [note, pointerNote, inputNote].filter(Boolean).join('; ') || undefined, actMs);
       history.push(`${offer.action}${label}`);
       return { outcome };
     };
@@ -538,6 +577,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       if (acted >= settings.maxSteps) return finish('budget', 'step_limit');
 
       const offers = buildOffers(snapshot, {
+        pointer: Boolean(deps.hands),
         values,
         lastTyped,
         canGoBack: navigated && acted > 0,
@@ -902,6 +942,44 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         (plan.ended === 'look' || plan.ended === 'plan complete') &&
         plan.doneAfter >= 0.5;
     }
+  }
+
+  /**
+   * The one free-text model call of the pointer path: the next step as a single instruction for the mouse model, written
+   * from the page as it is (the decision only chose to use the mouse). Without an answer the goal itself is the
+   * instruction (R1: the goal verbatim passed 16 of 28 tasks).
+   */
+  async function pointerInstruction(
+    page: Snapshot,
+  ): Promise<{ instruction: string; end?: PointerEnd }> {
+    const images: DecideImage[] = [];
+    try {
+      const shot = await deps.target.screenshot(DECISION_SHOT);
+      images.push({ url: `data:${shot.mimeType};base64,${shot.data}`, detail: 'auto' });
+    } catch {
+      // the instruction is written from the text alone
+    }
+    const request = {
+      question: POINTER_QUESTION,
+      schema: POINTER_SCHEMA,
+      context: promptOf(input.goal, page, values, history),
+      ...(images.length ? { images } : {}),
+    };
+    // The host's default schema model first; when it refuses (a retired model, a parameter it rejects), one retry with
+    // pointerModel when the configuration names one. The goal itself is the last resort: Dexter reads it as one gesture.
+    for (const model of deps.pointerModel ? [undefined, deps.pointerModel] : [undefined]) {
+      modelCalls += 1;
+      try {
+        const output = await deps.decider.extract(model ? { ...request, model } : request);
+        const choice = output.choice as { instruction?: unknown; end?: unknown } | null;
+        const text = typeof choice?.instruction === 'string' ? choice.instruction.trim() : '';
+        const end = choice?.end === 'release' || choice?.end === 'status' ? choice.end : undefined;
+        if (text) return { instruction: clip(text, 300), ...(end ? { end } : {}) };
+      } catch (error) {
+        if (error instanceof Cancelled) throw error;
+      }
+    }
+    return { instruction: clip(input.goal, 300) };
   }
 
   async function finishDone(

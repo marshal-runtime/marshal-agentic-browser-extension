@@ -23,7 +23,8 @@ export type OfferKind =
   | 'done'
   | 'blocked'
   | 'ask_owner'
-  | 'need_value';
+  | 'need_value'
+  | 'pointer';
 
 export interface Offer {
   readonly action: string;
@@ -40,6 +41,8 @@ export interface OfferContext {
   readonly values: Readonly<Record<string, string>>;
   readonly lastTyped: string | null;
   readonly canGoBack: boolean;
+  /** The mouse model (src/hands) can act on this page: offer `pointer` for what no listed element covers. */
+  readonly pointer?: boolean;
 }
 
 /** Values shorter than this are not masked: a one- or two-letter value would turn every word of a page into a token. */
@@ -178,6 +181,13 @@ export function buildOffers(snapshot: Snapshot, context: OfferContext): Offer[] 
     list.push({ action: 'scroll_up', kind: 'scroll_up', description: 'scroll back up' });
   if (context.canGoBack)
     list.push({ action: 'back', kind: 'back', description: 'go back to the previous page' });
+  if (context.pointer)
+    list.push({
+      action: 'pointer',
+      kind: 'pointer',
+      description:
+        'use the mouse directly for what no listed element can do: drag (a card, a slider), hover to open a menu, right-click, double-click, or click something that has no element in the list (a drawing, a canvas, an unlabelled control)',
+    });
   list.push(
     {
       action: 'wait',

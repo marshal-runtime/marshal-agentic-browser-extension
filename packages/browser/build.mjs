@@ -21,6 +21,13 @@ await build({
   loader: { '.html': 'text' },
 });
 
+// The mouse model's client sidecar (src/hands/sidecar.py) runs from dist/hands with the Dexter server's python.
+await mkdir(path.join(packageRoot, 'dist', 'hands'), { recursive: true });
+await copyFile(
+  path.join(packageRoot, 'src', 'hands', 'sidecar.py'),
+  path.join(packageRoot, 'dist', 'hands', 'sidecar.py'),
+);
+
 /**
  * The app backend's Swift helpers (native/ax-helper, native/ocr-helper) are copied into dist/native so an installed
  * extension carries them (src/app/*-client.ts look there first). On macOS they are built here when missing; set

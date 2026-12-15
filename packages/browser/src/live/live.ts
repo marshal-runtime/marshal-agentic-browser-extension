@@ -102,6 +102,20 @@ export const LIVE_TOOLS = [
   },
   { name: 'back', description: 'Go back one page.' },
   {
+    name: 'pointer',
+    description:
+      'Use the mouse for what no element ref can do: drag (a card, a slider), hover to open a menu, right-click, double-click, or click something that is not in the element list (a drawing, a canvas). A vision mouse model plays it from one short instruction.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        instruction: STR(
+          'Starts with the gesture and names the target by its visible text in double quotes, e.g. Drag the card "Candle" to the "Done" column, or Right-click "report.pdf". One target only.',
+        ),
+      },
+      required: ['instruction'],
+    },
+  },
+  {
     name: 'select_text',
     description:
       'Find text on the page, scroll to it, select it (like dragging the cursor over it) and mark it in yellow so the person sees it. Use the exact words as they appear on the page.',
@@ -208,6 +222,10 @@ function actionOf(
       return [{ kind: 'navigate', url: asText(args['url']) }];
     case 'back':
       return [{ kind: 'back' }];
+    case 'pointer':
+      return kind === 'app'
+        ? null
+        : [{ kind: 'pointer', instruction: asText(args['instruction']) }];
     default:
       return null;
   }

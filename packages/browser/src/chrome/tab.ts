@@ -45,6 +45,7 @@ import type {
   PageLocation,
   PanelFit,
   PanelInput,
+  PointerEvent,
   PointerMark,
   PressKey,
   Still,
@@ -1024,6 +1025,27 @@ export class ManagedTab implements Target {
         return { ok: false, error: error.message, dialog: error.dialog };
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
+  }
+
+  /** A mouse event from the mouse model (src/hands): CDP Input, so the person's cursor stays where it is. */
+  async pointerInput(event: PointerEvent): Promise<void> {
+    const at = { x: event.x, y: event.y };
+    const type =
+      event.type === 'move'
+        ? 'mouseMoved'
+        : event.type === 'down'
+          ? 'mousePressed'
+          : event.type === 'up'
+            ? 'mouseReleased'
+            : 'mouseWheel';
+    await this.send('Input.dispatchMouseEvent', {
+      type,
+      ...at,
+      button: event.button,
+      buttons: event.buttons,
+      clickCount: event.clickCount,
+      ...(type === 'mouseWheel' ? { deltaX: 0, deltaY: event.deltaY } : {}),
+    });
   }
 
   private async performPanelInput(input: PanelInput): Promise<ActOutcome> {

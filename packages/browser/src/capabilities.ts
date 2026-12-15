@@ -41,9 +41,15 @@ import { AxHelperClient, resolveAxHelperPath } from './app/ax-helper-client.js';
 import * as sessionOps from './session-ops.js';
 import { MODIFIERS, PRESS_KEYS, type Modifier, type PressKey } from './target.js';
 import { UserTab } from './user/tab.js';
+import { DexterHands, pointerCapable, type HandsConfiguration } from './hands/hands.js';
 
-export interface BrowserConfiguration extends LauncherOptions, SpeedConfiguration {
+export interface BrowserConfiguration
+  extends LauncherOptions,
+    SpeedConfiguration,
+    HandsConfiguration {
   readonly artifactDir?: string;
+  /** The model that writes the pointer instruction when the host's default schema model refuses. */
+  readonly pointerModel?: string;
   readonly minConfidence?: number;
   readonly maxSteps?: number;
   readonly wallMs?: number;
@@ -85,6 +91,8 @@ export class BrowserService {
   readonly lifecycle: Lifecycle;
   /** browser.live.tools / browser.live.tool: the page tools @marshal/live's sessions drive (src/live/live.ts). */
   private readonly live: LiveTools;
+  /** The mouse model (src/hands): browser.task's `pointer` action and browser.session.act {kind: pointer}. */
+  private readonly hands: DexterHands;
 
   constructor(
     private readonly deciderFor: (context?: InvocationContext) => Decider,
@@ -94,6 +102,7 @@ export class BrowserService {
     execute?: RuntimeExecuteFn,
   ) {
     this.launcher = new ChromeLauncher(configuration);
+    this.hands = new DexterHands(configuration);
     this.apps = new AppService({
       packageRoot: defaultPackageRoot(),
       configuration,
@@ -148,6 +157,7 @@ export class BrowserService {
     await this.launcher.closeAll();
     await this.apps.dispose();
     await this.installHelper?.dispose();
+    await this.hands.stop();
   }
 
   /** browser.chrome.install: the carried Chrome extension into the person's Chrome, in the background. */
@@ -340,6 +350,7 @@ export class BrowserService {
       ],
       decide,
       recorder: await this.lifecycle.recorderStatus(),
+      hands: this.hands.status(),
       openSessions: [
         ...[...this.sessions.values()].map((session) => ({
           sessionId: session.id,
@@ -453,8 +464,14 @@ export class BrowserService {
     bridge?: BridgeClient,
   ): Promise<Record<string, unknown>> {
     const session = this.session(args, bridge);
-    const action = parseAction(args['action']);
-    const outcome = await session.tab.act(action);
+    const raw = (args['action'] ?? {}) as Record<string, unknown>;
+    const outcome =
+      raw['kind'] === 'pointer'
+        ? await this.hands.run(session.tab, {
+            instruction: typeof raw['instruction'] === 'string' ? raw['instruction'] : '',
+            ...(raw['end'] === 'release' || raw['end'] === 'status' ? { end: raw['end'] } : {}),
+          })
+        : await session.tab.act(parseAction(raw));
     // An open dialog blocks page reads; the caller answers it first (browser.session.dialog).
     const snap = outcome.dialog ? null : await session.tab.snapshot().catch(() => null);
     return {
@@ -654,10 +671,20 @@ export class BrowserService {
           throw error;
         }
       }
+      const tab = session.tab;
       const result = await runTask(
         {
-          target: session.tab,
+          target: tab,
           decider,
+          ...(pointerCapable(tab) && this.hands.status().available
+            ? {
+                hands: (instruction: string, end?: 'release' | 'status') =>
+                  this.hands.run(tab, { instruction, ...(end ? { end } : {}) }),
+                ...(this.configuration.pointerModel
+                  ? { pointerModel: this.configuration.pointerModel }
+                  : {}),
+              }
+            : {}),
           saveShot: (shot, label) => this.save(shot, taskId, label),
           keepStepShots: this.configuration.keepStepShots === true,
           settings,

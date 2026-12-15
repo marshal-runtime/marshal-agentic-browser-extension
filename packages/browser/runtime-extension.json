@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "identity": "@marshal/browser",
   "displayName": "Browser",
-  "version": "0.5.1-live.14",
+  "version": "0.5.1-live.15",
   "entrypoint": "dist/runtime.cjs",
   "moduleFormat": "commonjs-bundle-v1",
   "configuration": {
@@ -82,6 +82,18 @@
           "type": "string",
           "minLength": 1,
           "description": "Absolute folder the carried Marley Chrome extension is copied to at activation, for Load unpacked; it outlives updates of this package. Default ~/.marshal/browser/chrome-extension."
+        },
+        "dexterUrl": {
+          "type": "string",
+          "description": "ws URL of a Dexter-1 server for the pointer action (e.g. a GPU server). Default: a local MLX server started on demand from dexterHome, stopped after 10 idle minutes."
+        },
+        "dexterHome": {
+          "type": "string",
+          "description": "The Dexter repository (github.com/Steelman-Labs/dexter) with server/.venv; default ~/.marshal/dexter/dexter."
+        },
+        "pointerModel": {
+          "type": "string",
+          "description": "A model for browser.task's one-line mouse instruction, asked only when the host's default schema model refuses (unset: the goal itself becomes the instruction then)."
         }
       },
       "additionalProperties": false
