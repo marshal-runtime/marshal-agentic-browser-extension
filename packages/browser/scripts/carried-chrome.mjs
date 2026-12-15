@@ -85,8 +85,11 @@ function openCdp(url) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Starts Chrome for Testing, headless, in a new temporary profile with `folder` loaded unpacked (and nothing else). */
-export async function launchThrowawayChrome(binary, folder) {
+/**
+ * Starts Chrome for Testing, headless, in a new temporary profile with `folder` loaded unpacked (and nothing else).
+ * `windowSize` ("1280,900") sizes the window its tabs open in; headless Chrome's own default is narrower.
+ */
+export async function launchThrowawayChrome(binary, folder, { windowSize } = {}) {
   if (!TESTING.test(binary)) throw new Error(`${binary} is not Chrome for Testing`);
   const profile = mkdtempSync(path.join(os.tmpdir(), 'mb-cft-profile-'));
   const child = spawn(
@@ -101,6 +104,7 @@ export async function launchThrowawayChrome(binary, folder) {
       '--no-default-browser-check',
       '--use-mock-keychain',
       '--password-store=basic',
+      ...(windowSize ? [`--window-size=${windowSize}`] : []),
       'about:blank',
     ],
     { stdio: 'ignore' },
@@ -140,6 +144,19 @@ export async function launchThrowawayChrome(binary, folder) {
     },
     /** What the person does in the popup: enter the address in "Developer: Marshal bridge" (an input `change`). */
     async setBridgeAddress(address) {
+      // A cold start can run the popup before the extension's service worker is up; the address it stores then never
+      // reached the worker (seen on Linux Chrome for Testing: no hello in 20 s). Wait for the worker first.
+      const workerUntil = Date.now() + 15_000;
+      for (;;) {
+        const { targetInfos } = await cdp.send('Target.getTargets');
+        const worker = targetInfos.some(
+          (target) =>
+            target.type === 'service_worker' &&
+            target.url === `chrome-extension://${id}/background.js`,
+        );
+        if (worker || Date.now() > workerUntil) break;
+        await sleep(100);
+      }
       const { targetId } = await cdp.send('Target.createTarget', {
         url: `chrome-extension://${id}/popup.html`,
         background: true,

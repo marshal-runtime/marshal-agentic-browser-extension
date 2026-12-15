@@ -8,6 +8,10 @@ export interface SpeedConfiguration {
   readonly valuePointers?: boolean;
   /** Start the want.data extract beside a decision that is likely the last (default true). */
   readonly speculativeExtract?: boolean;
+  /** Ask each next_action a second time with the list reversed; a pick the two orders disagree on is a near-tie (default false). */
+  readonly orderCheck?: boolean;
+  /** Write out an ordered run of single-button presses with one schema answer and replay it (default false). */
+  readonly orderedRun?: boolean;
 }
 
 export function speedSettings(configuration: SpeedConfiguration): Partial<EngineSettings> {
@@ -20,6 +24,12 @@ export function speedSettings(configuration: SpeedConfiguration): Partial<Engine
       : {}),
     ...(typeof configuration.speculativeExtract === 'boolean'
       ? { speculativeExtract: configuration.speculativeExtract }
+      : {}),
+    ...(typeof configuration.orderCheck === 'boolean'
+      ? { orderCheck: configuration.orderCheck }
+      : {}),
+    ...(typeof configuration.orderedRun === 'boolean'
+      ? { orderedRun: configuration.orderedRun }
       : {}),
   };
 }

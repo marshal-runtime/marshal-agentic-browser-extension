@@ -6,6 +6,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],
+    setupFiles: ['tests/setup.ts'],
     globals: false,
     testTimeout: 30_000,
     // VITEST_MAX_* in the environment would otherwise conflict with the default minimum (CPUs - 1).

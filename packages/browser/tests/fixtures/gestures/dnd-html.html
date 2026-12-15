@@ -1,0 +1,21 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Board (HTML drag)</title><style>
+body{font-family:-apple-system,Helvetica,Arial,sans-serif;margin:0;background:#f5f6f8;color:#222}
+header{background:#1f2937;color:#fff;padding:14px 24px;font-size:18px}
+main{padding:24px}
+.col{display:inline-block;vertical-align:top;width:260px;min-height:420px;background:#e5e7eb;border-radius:8px;margin-right:16px;padding:8px}.col h3{margin:4px 8px}.it{background:#fff;border-radius:6px;padding:12px;margin:8px;box-shadow:0 1px 2px #0003;user-select:none}</style></head><body><script>
+const RUN=new URLSearchParams(location.search).get('run')||'none';
+const TASK=location.pathname.split('/').pop().replace('.html','');
+// What the page itself sees of its visibility: at load (nobody drawing it), on every change, and at the first dragover and the drop.
+const seen={load:document.visibilityState,changes:[],over:null,drop:null};
+document.addEventListener('visibilitychange',()=>seen.changes.push(document.visibilityState));
+window.__result={ok:false,detail:'not done'};
+function report(ok,detail){window.__result={ok,detail};let b=document.getElementById('__status');if(!b){b=document.createElement('div');b.id='__status';b.style.cssText='position:fixed;left:0;right:0;bottom:0;background:#111827;color:#fff;padding:10px 24px;font-size:15px';document.body.appendChild(b)}b.textContent='Last action: '+detail;fetch('/report',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({run:RUN,task:TASK,ok,detail,t:Date.now()})}).catch(()=>{});}
+</script><header>Tasks board (HTML drag and drop)</header><main>
+<div class=col data-col="To do"><h3>To do</h3><div class=it draggable=true>Lamp</div><div class=it draggable=true>Candle</div><div class=it draggable=true>Vase</div></div><div class=col data-col="Doing"><h3>Doing</h3><div class=it draggable=true>Rug</div></div><div class=col data-col="Done"><h3>Done</h3></div></main>
+<script>let dragged=null;
+document.querySelectorAll('.it').forEach(el=>el.addEventListener('dragstart',e=>{dragged=el;e.dataTransfer.setData('text/plain',el.textContent);e.dataTransfer.effectAllowed='move'}));
+document.querySelectorAll('.col').forEach(col=>{col.addEventListener('dragover',e=>{e.preventDefault();if(seen.over===null)seen.over=document.visibilityState});
+col.addEventListener('drop',e=>{e.preventDefault();seen.drop=document.visibilityState;const name=e.dataTransfer.getData('text/plain');if(dragged)col.appendChild(dragged);dragged=null;
+const cand=[...document.querySelectorAll('.it')].find(x=>x.textContent==='Candle');const where=cand.closest('.col').dataset.col;
+report(where==='Done'&&name==='Candle','Candle in '+where+' (data '+JSON.stringify(name)+'); visibility load='+seen.load+' over='+seen.over+' drop='+seen.drop+' changes='+(seen.changes.join(',')||'none'))})});
+</script><div id="__status" style="position:fixed;left:0;right:0;bottom:0;background:#111827;color:#fff;padding:10px 24px;font-size:15px">Last action: none</div></body></html>

@@ -1114,15 +1114,30 @@ export class ManagedTab implements Target {
     return this.settle(began, navigations, moves);
   }
 
-  /** Lets go of a held drag where it is (a drop for an intercepted HTML drag). */
-  private async releaseHeld(): Promise<void> {
+  /** Lets go of a held drag where it is (a drop for an intercepted HTML drag; a cancel when `cancel`). */
+  private async releaseHeld(cancel = false): Promise<void> {
     const held = this.held;
     if (!held) return;
     this.held = null;
     const at = { x: held.x, y: held.y };
     if (held.data)
-      await this.send('Input.dispatchDragEvent', { type: 'drop', ...at, data: held.data });
+      await this.send('Input.dispatchDragEvent', {
+        type: cancel ? 'dragCancel' : 'drop',
+        ...at,
+        data: held.data,
+      });
     await this.mouse('mouseReleased', at, { button: 'left', buttons: 0, clickCount: 1 });
+  }
+
+  /** A drag nobody finished (a cancelled task, a session caller that walked away) is cancelled, never left held. */
+  async release(): Promise<void> {
+    if (!this.held || this.closed) {
+      this.held = null;
+      return;
+    }
+    await this.releaseHeld(true).catch(() => {
+      this.held = null;
+    });
   }
 
   private async dragMove(x: number, y: number, release: boolean): Promise<ActOutcome> {
@@ -1667,6 +1682,7 @@ export class ManagedTab implements Target {
 
   async close(): Promise<void> {
     if (this.closed) return;
+    await this.release();
     this.closed = true;
     this.offEvents();
     this.dialogWaiters.clear();

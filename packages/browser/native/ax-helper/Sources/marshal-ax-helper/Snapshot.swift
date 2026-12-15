@@ -44,6 +44,8 @@ struct SnapshotElement {
   /// Enter there presses its default button). A cancel button carries none: cancelling is never the risky act.
   /// AX has no standard "destructive" attribute, so no signal claims one.
   var ownerSignal: String? = nil
+  /// A slider or stepper (AXSlider, AXIncrementor) with numeric bounds: min, max and the value now.
+  var range: (min: Double, max: Double, now: Double)? = nil
 }
 
 /// The typed context the walk carries: whether it is inside a sheet or dialog, and that container's default button.
@@ -297,10 +299,19 @@ enum Snapshot {
       }
     }
 
+    var range: (min: Double, max: Double, now: Double)? = nil
+    if role == "AXSlider" || role == "AXIncrementor",
+      let low = AXAttr.double(element, kAXMinValueAttribute as String),
+      let high = AXAttr.double(element, kAXMaxValueAttribute as String),
+      let now = AXAttr.double(element, kAXValueAttribute as String), high > low
+    {
+      range = (low, high, now)
+    }
+
     return SnapshotElement(
       id: id, role: role, label: label, value: value, enabled: enabled, editable: editable,
       checked: checked, expanded: expanded, selected: selected, frame: frame, offscreen: offscreen,
-      actions: actions, subrole: subrole, secure: secure, ownerSignal: ownerSignal
+      actions: actions, subrole: subrole, secure: secure, ownerSignal: ownerSignal, range: range
     )
   }
 
@@ -384,6 +395,34 @@ enum Snapshot {
           out.append(SnapshotElement(
             id: cache.register(menuItem), role: "AXMenuItem", label: itemLabel, value: nil, enabled: true,
             editable: false, checked: nil, expanded: nil, selected: nil, frame: itemFrame, offscreen: false,
+            actions: AXAttr.actionNames(menuItem)
+          ))
+        }
+      }
+    }
+    return out
+  }
+
+  /// The app's menu commands, read without opening a menu: each enabled item of each menu-bar menu, one level deep,
+  /// labelled "Menu > Item". AXPress on such an item runs its command while the menu stays closed, so nothing opens on
+  /// screen: the app's own commands (File > New, Format > Make Plain Text) with no real input. The Apple menu (the menu
+  /// bar's first item) holds the Mac's commands, not the app's (Log Out, Restart, Force Quit), and is never listed;
+  /// items that only open a submenu and separators are left out. The frame is zero: a closed menu has no place on screen.
+  static func menuCommands(appElement: AXUIElement, cache: ElementCache, limit: Int = 150) -> [SnapshotElement] {
+    guard let menuBarRaw = AXAttr.value(appElement, kAXMenuBarAttribute as String) else { return [] }
+    let menuBar = menuBarRaw as! AXUIElement
+    var out: [SnapshotElement] = []
+    for (index, item) in AXAttr.children(menuBar).enumerated() where index > 0 && AXAttr.role(item) == "AXMenuBarItem" {
+      guard let menuTitle = AXAttr.string(item, kAXTitleAttribute as String), !menuTitle.isEmpty else { continue }
+      for menu in AXAttr.children(item) where AXAttr.role(menu) == "AXMenu" {
+        for menuItem in AXAttr.children(menu) where AXAttr.role(menuItem) == "AXMenuItem" {
+          if out.count >= limit { return out }
+          guard let title = AXAttr.string(menuItem, kAXTitleAttribute as String), !title.isEmpty else { continue }
+          guard AXAttr.bool(menuItem, kAXEnabledAttribute as String) ?? true else { continue }
+          if AXAttr.children(menuItem).contains(where: { AXAttr.role($0) == "AXMenu" }) { continue }
+          out.append(SnapshotElement(
+            id: cache.register(menuItem), role: "AXMenuItem", label: menuTitle + " > " + title, value: nil, enabled: true,
+            editable: false, checked: nil, expanded: nil, selected: nil, frame: .zero, offscreen: false,
             actions: AXAttr.actionNames(menuItem)
           ))
         }

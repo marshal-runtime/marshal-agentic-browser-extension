@@ -64,6 +64,11 @@ export interface Snapshot {
   readonly viewport: { readonly w: number; readonly h: number };
   readonly omitted: number;
   /**
+   * The backend knows this state is complete and nothing is loading (an app with no window open), so the engine does
+   * not ask whether the page is ready.
+   */
+  readonly ready?: boolean;
+  /**
    * True when every control inside a form carries its `formAction` (the managed snapshot). A backend that cannot see
    * form targets (the user backend's bridge) leaves it unset, and the engine then treats a submit as going anywhere.
    */
@@ -371,6 +376,12 @@ export interface Target {
   /** All visible text, capped by the backend. */
   fullText(): Promise<string>;
   close(): Promise<void>;
+  /**
+   * Lets go of anything a caller left held (a drag holding the mouse button): an abandoned drag is cancelled, not
+   * dropped. runTask calls it when a task starts and when it ends or is cancelled; close() does it too. Absent on a
+   * backend that never holds.
+   */
+  release?(): Promise<void>;
   /**
    * A navigation to another document started after `snapshot` was taken (a late one, set off by an earlier action or
    * by the page itself): a decision made from that snapshot is stale. Absent on a backend that cannot tell.

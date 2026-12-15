@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Audio</title><style>
+body{font-family:-apple-system,Helvetica,Arial,sans-serif;margin:0;background:#f5f6f8;color:#222}
+header{background:#1f2937;color:#fff;padding:14px 24px;font-size:18px}
+main{padding:24px}
+.card{background:#fff;border:1px solid #ddd;border-radius:8px;padding:16px;margin:0 16px 16px 0;display:inline-block;vertical-align:top}
+button{font-size:14px;padding:6px 14px;border-radius:6px;border:1px solid #999;background:#fff;cursor:pointer}
+</style></head><body><script>
+const RUN=new URLSearchParams(location.search).get('run')||'none';
+const TASK=location.pathname.split('/').pop().replace('.html','');
+window.__result={ok:false,detail:'not done'};
+function report(ok,detail){window.__result={ok,detail};let b=document.getElementById('__status');if(!b){b=document.createElement('div');b.id='__status';b.style.cssText='position:fixed;left:0;right:0;bottom:0;background:#111827;color:#fff;padding:10px 24px;font-size:15px';document.body.appendChild(b)}b.textContent='Last action: '+detail;fetch('/report',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({run:RUN,task:TASK,ok,detail,t:Date.now()})}).catch(()=>{});}
+</script><header>Audio settings</header><main><div class="card" style="width:500px">
+<label>Volume <input id=v type=range min=0 max=100 value=80 style="width:360px"></label> <span id=o>80</span>
+<p>Set the volume to 30.</p></div></main><script>const v=document.getElementById('v');v.oninput=v.onchange=()=>{document.getElementById('o').textContent=v.value;report(Math.abs(v.value-30)<=3,'value='+v.value)}</script><div id="__status" style="position:fixed;left:0;right:0;bottom:0;background:#111827;color:#fff;padding:10px 24px;font-size:15px">Last action: none</div></body></html>

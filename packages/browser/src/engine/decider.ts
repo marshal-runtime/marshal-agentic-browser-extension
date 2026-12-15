@@ -52,6 +52,87 @@ export interface Decider {
   probe(): Promise<{ readonly available: boolean; readonly detail: string }>;
 }
 
+/**
+ * Hedged decisions (Phase 5). A decision slower than the measured spread of recent ones is asked a second time; the
+ * first answer wins and the late one is dropped (the host offers no cancel). The delay is the upper fence of recent
+ * latencies, Q3 + 1.5 x IQR over the last HEDGE_WINDOW answers, clamped to [HEDGE_MIN_MS, HEDGE_MAX_MS]; with fewer
+ * than HEDGE_MIN_SAMPLES it is HEDGE_DEFAULT_MS. Only judge() is hedged: extract() answers are long and rarely retried.
+ */
+const HEDGE_WINDOW = 30;
+const HEDGE_MIN_SAMPLES = 5;
+const HEDGE_DEFAULT_MS = 2500;
+const HEDGE_MIN_MS = 700;
+const HEDGE_MAX_MS = 6000;
+const latencies: number[] = [];
+const hedgeCounters = { decisions: 0, hedged: 0, hedgeWon: 0 };
+
+/** How many decisions were hedged and how often the second request answered first (browser.status decide.hedge). */
+export function hedgeStats(): Readonly<typeof hedgeCounters> & { readonly delayMs: number } {
+  return { ...hedgeCounters, delayMs: hedgeDelay() };
+}
+
+export function hedgeDelay(samples: readonly number[] = latencies): number {
+  if (samples.length < HEDGE_MIN_SAMPLES) return HEDGE_DEFAULT_MS;
+  const sorted = [...samples].sort((a, b) => a - b);
+  const at = (q: number): number => {
+    const index = (sorted.length - 1) * q;
+    const low = Math.floor(index);
+    const high = Math.ceil(index);
+    return (sorted[low] ?? 0) + ((sorted[high] ?? 0) - (sorted[low] ?? 0)) * (index - low);
+  };
+  const q1 = at(0.25);
+  const q3 = at(0.75);
+  return Math.round(Math.min(HEDGE_MAX_MS, Math.max(HEDGE_MIN_MS, q3 + 1.5 * (q3 - q1))));
+}
+
+function noteLatency(ms: number): void {
+  latencies.push(ms);
+  if (latencies.length > HEDGE_WINDOW) latencies.shift();
+}
+
+/** Runs ask() and, when it has not answered after the hedge delay, once more; the first success wins. */
+export function hedged<T>(ask: () => Promise<T>, delayMs: number = hedgeDelay()): Promise<T> {
+  hedgeCounters.decisions += 1;
+  const began = Date.now();
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let failures = 0;
+    let launched = 1;
+    let firstError: Error | undefined;
+    const attempt = (second: boolean): void => {
+      ask().then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (second) hedgeCounters.hedgeWon += 1;
+          noteLatency(Date.now() - began);
+          resolve(value);
+        },
+        (error: unknown) => {
+          failures += 1;
+          firstError ??=
+            error instanceof Error ? error : new DecideError('HOST_ERROR', 'decide failed', true);
+          // An error before the hedge fired is the answer (no retry of a refusal); after it, the other request may win.
+          if (settled) return;
+          if (failures >= launched && (launched === 2 || !second)) {
+            settled = true;
+            clearTimeout(timer);
+            reject(firstError);
+          }
+        },
+      );
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      launched = 2;
+      hedgeCounters.hedged += 1;
+      attempt(true);
+    }, delayMs);
+    attempt(false);
+  });
+}
+
 /** A decider bound to the invocation that asks, so the host applies that caller's policy to the model call. */
 export function createHostDecider(execute: RuntimeExecuteFn, context?: InvocationContext): Decider {
   const call = async (input: unknown): Promise<Record<string, unknown>> => {
@@ -97,7 +178,7 @@ export function createHostDecider(execute: RuntimeExecuteFn, context?: Invocatio
   };
   return {
     async judge(input) {
-      const output = await call(input);
+      const output = await hedged(() => call(input));
       if (typeof output['answers'] !== 'object' || output['answers'] === null) {
         throw new DecideError('JEV_INVALID_RESPONSE', 'decide answered without answers');
       }

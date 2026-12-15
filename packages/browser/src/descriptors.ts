@@ -327,7 +327,20 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
       'Gives a goal ("open X and get me Y") to a code loop: each step one marshal.models.decide call with a marked screenshot picks the action, code guards stop on off-site, sign-in-grant or payment links. Returns status done | needs_input | needs_owner | blocked | low_confidence | budget | decisions_unavailable | cancelled, the data/text/screenshot asked for in want, and a per-step trace.',
     inputSchema: object(
       {
-        goal: { type: 'string' },
+        goal: {
+          type: 'string',
+          description:
+            'What to do. May be left out when script names a saved site script: it runs for its saved goal.',
+        },
+        script: {
+          type: 'string',
+          description:
+            "Replay this saved site script (its name from browser.live.tool or a task result) before deciding; a step that no longer matches is decided and the script repaired. Without it, one decision picks one of the site's scripts for the goal, or none.",
+        },
+        scripts: {
+          type: 'boolean',
+          description: 'false: neither replay nor save site scripts for this run.',
+        },
         startUrl: { type: 'string' },
         on: {
           enum: ['auto', 'managed', 'user', 'app'],
@@ -381,11 +394,16 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
           description: 'Attach the marked screenshot to each decision (default true).',
         },
       },
-      ['goal'],
+      [],
     ),
     outputSchema: object({
       ...OK_ERROR,
       taskId: { type: 'string' },
+      script: {
+        type: 'object',
+        description:
+          'The site script this run used or saved: {name, use: replayed | repaired | saved, steps, miss?}. Saved scripts hold the steps and value names, never the values.',
+      },
       backend: { type: 'string' },
       userBrowser: { type: 'object' },
       setup: {
@@ -648,11 +666,18 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
     version: '0.2.0',
     title: 'Live page tools',
     description:
-      'The instructions and tool declarations a Gemini Live session (@marshal/live) uses to drive a browser tab (kind browser) or a Mac app (kind app). Run each tool with browser.live.tool.',
-    inputSchema: object({ kind: { enum: ['browser', 'app'] } }),
+      'The instructions and tool declarations a Gemini Live session (@marshal/live) uses to drive a browser tab (kind browser) or a Mac app (kind app). By default: do {goal, values} (the browser.task engine on the session, every gesture), run {script, values} (a saved site script), look, stop and a few ref-free extras. steps:true gives the single-step tools with element refs instead. Run each tool with browser.live.tool.',
+    inputSchema: object({
+      kind: { enum: ['browser', 'app'] },
+      steps: {
+        type: 'boolean',
+        description: 'The single-step tools with element refs (default false).',
+      },
+    }),
     outputSchema: object({
       ...OK_ERROR,
       kind: { type: 'string' },
+      mode: { enum: ['do', 'steps'] },
       instructions: { type: 'string' },
       tools: { type: 'array', items: { type: 'object' } },
     }),
@@ -663,7 +688,7 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
     version: '0.2.0',
     title: 'Run a Live page tool',
     description:
-      'Runs one tool from browser.live.tools (look, click, type, press, scroll, go_to, back, select_text, copy, history; in managed Chrome also the mouse gestures by code double_click, right_click, hover, drag, set_value and click_at, and pointer: a slow mouse gesture by the Dexter model) on a session and answers with ok and the page as it now stands.',
+      'Runs one tool from browser.live.tools: do / run (a goal or a saved script through the browser.task engine on the session; answers when done, needing the owner or unsure, with its steps and the page), stop (cancels a running do or run at once), look; or a single-step tool (look, click, type, press, scroll, go_to, back, select_text, copy, history; in managed Chrome also the gestures by code double_click, right_click, hover, drag, set_value and click_at; pointer, the Dexter mouse model, only when pointerOffer is on) on a session and answers with ok and the page as it now stands.',
     inputSchema: object({
       sessionId: { type: 'string' },
       kind: { enum: ['browser', 'app'] },
@@ -679,6 +704,17 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
       note: { type: 'string' },
       pages: { type: 'array', items: { type: 'object' } },
       ms: { type: 'number' },
+      done: { type: 'boolean' },
+      status: { type: 'string' },
+      reason: { type: 'string' },
+      steps: { type: 'array', items: { type: 'string' } },
+      stopped: { type: 'boolean' },
+      script: { type: 'object' },
+      scripts: { type: 'array', items: { type: 'object' } },
+      taskId: {
+        type: 'string',
+        description: 'do / run: the engine task, for browser.task.get (its full trace).',
+      },
     }),
   },
   ...LIFECYCLE_DESCRIPTORS,

@@ -4,14 +4,20 @@
  * already had, never focuses Chrome, and closes only the tab it opened.
  *
  * Code guards on top of the task engine's (which every backend gets): a secret field (password, one-time code, or a
- * value the bridge masked) is never typed into or clicked, even by a direct `browser.session.act`; the bridge's own
- * local `type` verb does not refuse those.
+ * value the bridge masked) is never typed into, clicked or used by any gesture, even by a direct `browser.session.act`;
+ * the bridge's own local `type` verb does not refuse those (its gesture verbs do).
+ *
+ * Mouse gestures (hover, double/right click, click at a point, drag with hold, sliders) go through the extension's
+ * chrome.debugger verbs (chrome-extension/gestures.js): CDP mouse events in that tab, never the person's own pointer.
+ * They are offered only when the extension listed every gesture verb in its hello at connect; an older build gets
+ * `unsupported_on_backend` for each, as before.
  */
 import { markTextScript, type MarkTextResult } from '../page/mark-text.js';
 import { readFile, unlink } from 'node:fs/promises';
 import { isSecret } from '../engine/guards.js';
 import type {
   ActOutcome,
+  PointerMark,
   ScreencastFrameMeta,
   ScreencastHandle,
   ScreencastOptions,
@@ -23,8 +29,26 @@ import type {
   TargetAction,
 } from '../target.js';
 import { EDITING_KEYS, unsupportedOn } from '../target.js';
-import { BridgeError, type BridgeClient, type BridgeSnapshot, type BridgeTab } from './bridge.js';
-import { decodePng, drawMarks, encodeJpeg, encodePng, scaleTo, type Mark } from './image.js';
+import {
+  BRIDGE_GESTURE_VERBS,
+  BridgeError,
+  type BridgeClient,
+  type BridgeSnapshot,
+  type BridgeStatus,
+  type BridgeTab,
+} from './bridge.js';
+import {
+  crop,
+  decodePng,
+  drawGrid,
+  drawMarks,
+  drawRing,
+  encodeJpeg,
+  encodePng,
+  resize,
+  scaleTo,
+  type Mark,
+} from './image.js';
 import { startScreencast } from './screencast.js';
 import { bridgeToSnapshot } from './snapshot.js';
 
@@ -35,6 +59,20 @@ const FULL_TEXT = 50_000;
 const LOAD_WAIT_MS = 10_000;
 const LOAD_POLL_MS = 300;
 const MAX_WAIT_MS = 10_000;
+/** A grid screenshot's longer side and JPEG quality when the caller names none (as the managed tab captures it). */
+const GRID_WIDTH = 768;
+const GRID_QUALITY = 80;
+
+/** An answer of a gesture verb (chrome-extension/gestures.js). */
+interface GestureAnswer {
+  readonly ok?: boolean;
+  readonly x?: number;
+  readonly y?: number;
+  readonly url?: string;
+  readonly loading?: boolean;
+  readonly held?: { readonly x?: number; readonly y?: number };
+  readonly now?: number;
+}
 
 export interface UserTabDeps {
   readonly readFile?: (path: string) => Promise<Buffer>;
@@ -47,6 +85,9 @@ export class UserTab implements Target {
   readonly backend = 'user';
   private last: Snapshot | null = null;
   private closed = false;
+  /** Where a drag holds the mouse button down (viewport CSS pixels), until drag_move releases it or it is cancelled. */
+  private held: { x: number; y: number } | null = null;
+  private lastPointer: PointerMark | null = null;
   private readonly read: (path: string) => Promise<Buffer>;
   private readonly remove: (path: string) => Promise<void>;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -56,6 +97,8 @@ export class UserTab implements Target {
     private bridge: BridgeClient,
     readonly tabId: number,
     deps: UserTabDeps,
+    /** True when the extension listed every gesture verb in its hello (read once, when the tab opens). */
+    readonly gestures: boolean = false,
   ) {
     this.read = deps.readFile ?? ((file) => readFile(file));
     this.remove = deps.removeFile ?? ((file) => unlink(file));
@@ -67,10 +110,16 @@ export class UserTab implements Target {
   static async open(bridge: BridgeClient, url: string, deps: UserTabDeps = {}): Promise<UserTab> {
     if (!/^https?:\/\//i.test(url))
       throw new Error('BROWSER_BAD_INPUT: the user backend opens only http(s) addresses');
+    const gestures = await offersGestures(bridge);
     const tab = await bridge.call<BridgeTab>('browserbridge.tabs.open', { url, active: false });
     if (!Number.isInteger(tab.tabId))
       throw new BridgeError('failed', 'tabs.open returned no tabId');
-    return new UserTab(bridge, tab.tabId, deps);
+    return new UserTab(bridge, tab.tabId, deps, gestures);
+  }
+
+  /** Where the automation's mouse last went in this tab (a gesture's point); the plain click verb reports none. */
+  get pointer(): PointerMark | null {
+    return this.lastPointer;
   }
 
   get description(): string {
@@ -96,6 +145,7 @@ export class UserTab implements Target {
       tabId: this.tabId,
       maxText: SNAPSHOT_TEXT,
       maxElements: SNAPSHOT_ELEMENTS,
+      ...(this.gestures ? { gestures: true } : {}),
     });
     this.last = bridgeToSnapshot(raw);
     return this.last;
@@ -111,6 +161,12 @@ export class UserTab implements Target {
   }
 
   private async perform(action: TargetAction): Promise<ActOutcome> {
+    // While a drag holds the button, only moving it (or letting it go) can happen: anything else would act mid-drag.
+    if (this.held && action.kind !== 'drag_move')
+      return {
+        ok: false,
+        error: 'drag-held: a drag holds the mouse button; finish it with drag_move (release: true)',
+      };
     switch (action.kind) {
       case 'navigate': {
         if (!/^https?:\/\//i.test(action.url))
@@ -140,17 +196,26 @@ export class UserTab implements Target {
         });
         return { ok: true, navigated: action.key === 'Enter' ? await this.settle(before) : false };
       }
-      case 'hover':
       case 'upload':
+        // The Chrome extension takes no uploads (its README).
+        return unsupportedOn('user', action.kind);
+      case 'hover':
       case 'double_click':
       case 'right_click':
       case 'click_at':
       case 'drag':
       case 'drag_move':
       case 'set_value':
-        // The bridge has no hover or mouse-gesture verb (a later change, through chrome.debugger), and the Chrome
-        // extension takes no uploads (its README).
-        return unsupportedOn('user', action.kind);
+        // An extension older than the gesture verbs: decided from its hello at connect, never tried.
+        if (!this.gestures) return unsupportedOn('user', action.kind);
+        try {
+          return await this.gesture(action);
+        } catch (error) {
+          // A verb the connected extension turned out not to have (it was replaced since the tab opened).
+          if (error instanceof BridgeError && error.code === 'unsupported')
+            return unsupportedOn('user', action.kind);
+          throw error;
+        }
       case 'wait':
         await this.sleep(Math.min(Math.max(action.ms, 0), MAX_WAIT_MS));
         return { ok: true };
@@ -209,6 +274,139 @@ export class UserTab implements Target {
     }
   }
 
+  private async gesture(
+    action: Extract<
+      TargetAction,
+      {
+        kind:
+          | 'hover'
+          | 'double_click'
+          | 'right_click'
+          | 'click_at'
+          | 'drag'
+          | 'drag_move'
+          | 'set_value';
+      }
+    >,
+  ): Promise<ActOutcome> {
+    const before = this.last?.url ?? '';
+    if (action.kind === 'click_at') {
+      const answer = await this.call<GestureAnswer>('browserbridge.clickAt', {
+        tabId: this.tabId,
+        x: action.x,
+        y: action.y,
+      });
+      this.mark(action.x, action.y);
+      return { ok: true, navigated: await this.settle(before, answer) };
+    }
+    if (action.kind === 'drag_move') {
+      if (!this.held) return { ok: false, error: 'no-drag: no drag holds the mouse button' };
+      const release = action.release === true;
+      let answer: GestureAnswer;
+      try {
+        answer = await this.call<GestureAnswer>('browserbridge.dragMove', {
+          tabId: this.tabId,
+          x: action.x,
+          y: action.y,
+          release,
+        });
+      } catch (error) {
+        // The extension let go itself (the tab reloaded, the debugger detached): nothing is held any more.
+        if (error instanceof BridgeError && error.bridgeCode === 'no-drag') this.held = null;
+        throw error;
+      }
+      if (!release) {
+        this.held = {
+          x: Number(answer.held?.x ?? action.x),
+          y: Number(answer.held?.y ?? action.y),
+        };
+        this.mark(this.held.x, this.held.y);
+        return { ok: true };
+      }
+      this.held = null;
+      this.mark(action.x, action.y);
+      return { ok: true, navigated: await this.settle(before, answer) };
+    }
+    const element = this.element(action.ref);
+    if (!element) return { ok: false, error: `unknown-ref: ${action.ref}; take a new snapshot` };
+    const target =
+      action.kind === 'drag' && 'ref' in action.to ? this.element(action.to.ref) : undefined;
+    if (action.kind === 'drag' && 'ref' in action.to && !target)
+      return { ok: false, error: `unknown-ref: ${action.to.ref}; take a new snapshot` };
+    if (isSecret(element) || (target && isSecret(target)))
+      return {
+        ok: false,
+        error: 'secret-field: a password or code field of the person; they use it themselves',
+      };
+    switch (action.kind) {
+      case 'hover': {
+        const answer = await this.call<GestureAnswer>('browserbridge.hover', {
+          tabId: this.tabId,
+          ref: element.node,
+        });
+        this.markAnswer(answer);
+        return { ok: true };
+      }
+      case 'double_click': {
+        const answer = await this.call<GestureAnswer>('browserbridge.dblclick', {
+          tabId: this.tabId,
+          ref: element.node,
+        });
+        this.markAnswer(answer);
+        return { ok: true, navigated: await this.settle(before, answer) };
+      }
+      case 'right_click': {
+        const answer = await this.call<GestureAnswer>('browserbridge.contextmenu', {
+          tabId: this.tabId,
+          ref: element.node,
+        });
+        this.markAnswer(answer);
+        return { ok: true };
+      }
+      case 'drag': {
+        const hold = action.hold === true;
+        const answer = await this.call<GestureAnswer>('browserbridge.drag', {
+          tabId: this.tabId,
+          ref: element.node,
+          to: 'ref' in action.to ? { ref: target?.node } : { x: action.to.x, y: action.to.y },
+          ...(hold ? { hold: true } : {}),
+        });
+        if (hold) {
+          this.held = { x: Number(answer.held?.x) || 0, y: Number(answer.held?.y) || 0 };
+          this.mark(this.held.x, this.held.y);
+          return { ok: true };
+        }
+        return { ok: true, navigated: await this.settle(before, answer) };
+      }
+      case 'set_value': {
+        await this.call<GestureAnswer>('browserbridge.setValue', {
+          tabId: this.tabId,
+          ref: element.node,
+          value: action.value,
+        });
+        return { ok: true };
+      }
+      default:
+        return { ok: false, error: 'unknown-action' };
+    }
+  }
+
+  private mark(x: number, y: number): void {
+    this.lastPointer = { x, y, at: this.now() };
+  }
+
+  private markAnswer(answer: GestureAnswer): void {
+    if (typeof answer.x === 'number' && typeof answer.y === 'number') this.mark(answer.x, answer.y);
+  }
+
+  /** A drag nobody finished (a cancelled task, a caller that walked away) is cancelled in the page, never dropped. */
+  async release(): Promise<void> {
+    if (!this.held) return;
+    this.held = null;
+    if (this.closed) return;
+    await this.call('browserbridge.dragCancel', { tabId: this.tabId }).catch(() => undefined);
+  }
+
   /** After a click or Enter: wait (bounded) while the tab loads; true when its address changed. */
   private async settle(
     before: string,
@@ -232,14 +430,37 @@ export class UserTab implements Target {
 
   async screenshot(options: ScreenshotOptions = {}): Promise<Shot> {
     const { png, cssWidth } = await this.capture();
+    if (options.grid && this.gestures) {
+      // The pointing grid (engine/point.ts): drawn on the image, never on the person's page.
+      const grid = options.grid;
+      const full = decodePng(png);
+      const scale = cssWidth > 0 ? full.width / cssWidth : 1;
+      const region = crop(full, grid.x * scale, grid.y * scale, grid.w * scale, grid.h * scale);
+      const longest = options.width ?? GRID_WIDTH;
+      const ratio = longest / Math.max(grid.w, grid.h);
+      const image = resize(
+        region,
+        Math.max(1, Math.round(grid.w * ratio)),
+        Math.max(1, Math.round(grid.h * ratio)),
+      );
+      drawGrid(image, grid.cols, grid.rows);
+      return {
+        data: encodeJpeg(image, options.quality ?? GRID_QUALITY).toString('base64'),
+        mimeType: 'image/jpeg',
+      };
+    }
     const marks = (options.marks ?? []).flatMap((element): Mark[] =>
       element.box && !element.offscreen ? [{ ref: element.ref, box: element.box }] : [],
     );
     const format = options.format ?? 'png';
-    if (!marks.length && !options.width && format === 'png')
+    const pointer = this.gestures ? options.pointer : undefined;
+    if (!marks.length && !pointer && !options.width && format === 'png')
       return { data: png.toString('base64'), mimeType: 'image/png' };
     let image = decodePng(png);
-    if (marks.length) drawMarks(image, marks, cssWidth > 0 ? image.width / cssWidth : 1);
+    const scale = cssWidth > 0 ? image.width / cssWidth : 1;
+    if (marks.length) drawMarks(image, marks, scale);
+    // A held drag shows nothing at the pointer: the ring and its tag say where the held item is (engine/point.ts).
+    if (pointer) drawRing(image, pointer.x * scale, pointer.y * scale, scale);
     if (options.width) image = scaleTo(image, options.width);
     return format === 'jpeg'
       ? {
@@ -301,6 +522,7 @@ export class UserTab implements Target {
 
   async close(): Promise<void> {
     if (this.closed) return;
+    await this.release();
     this.closed = true;
     await this.bridge
       .call('browserbridge.tabs.close', { tabId: this.tabId })
@@ -322,5 +544,20 @@ export class UserTab implements Target {
       if (error instanceof BridgeError && error.code === 'no_tab') this.closed = true;
       throw error;
     }
+  }
+}
+
+/**
+ * True when the connected extension listed every gesture verb in its hello. Read from the bridge's status, which holds
+ * what the extension said about itself at connect; a build without the list (older than the verbs), no browser, or a
+ * status that fails all mean no gestures: each is then `unsupported_on_backend`, never a call that fails mid-task.
+ */
+async function offersGestures(bridge: BridgeClient): Promise<boolean> {
+  try {
+    const status = await bridge.call<BridgeStatus>('browserbridge.status', {});
+    const listed = status.browser?.hello?.capabilities;
+    return Array.isArray(listed) && BRIDGE_GESTURE_VERBS.every((verb) => listed.includes(verb));
+  } catch {
+    return false;
   }
 }

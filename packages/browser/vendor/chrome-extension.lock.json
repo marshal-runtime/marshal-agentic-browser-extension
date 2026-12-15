@@ -1,22 +1,23 @@
 {
   "repository": "https://github.com/zyg-edge/marley-browser-extension",
   "branch": "main",
-  "commit": "21c1e1575fe85bfec8bb22bb501214de692e733a",
+  "commit": "6fc42b1651fe3ccfabe4b4c8772e178229899029",
   "path": "chrome-extension",
   "channel": "developer",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "extensionId": "hoeikcjhdgpjcbdjjkkfngdencimlnok",
   "files": {
-    "background.js": "9d1f489b92d27b9aa974e26c71f9827ba847365dee4c60e89589090890eed6b0",
+    "background.js": "553038de8962542770e4b4baff1f68804cbd88a967383e2cacf56006037bf3d4",
+    "gestures.js": "6853747cad2fda07c4bdbfd5c5f0a97177978e2779b2de015cf763729a505c81",
     "icons/icon128.png": "995b42005cc13da886e384714004d29f649e8e9043697f7a8ea63ddc32a140b6",
     "icons/icon16.png": "8daf8ae3f180eb3fc7a3e0b1a430d44a8495bc50e099b3bc23938774430aa2e3",
     "icons/icon32.png": "82cef53efed2a830b389cb6c82aee5865132308d7817fc98aa547298f906da2b",
     "icons/icon48.png": "5b9062d7fa1b95fe17301d226e71ff4922927d506a7d69d637c4cf6bfa768204",
     "install-channel.js": "e592ec4d763784dbf0e38ba3435835a6c28d844c9aea658d2b3c0ca591d1b24d",
-    "manifest.json": "4de7b3cb768d36724f99dd3ad663c5423e192891b74620da7fd706eed3aa10b4",
+    "manifest.json": "d9f9f915d9b0c4b99c17cd26785d0900f0289f65ca9c8fd2e293c01fd01933bb",
     "page.js": "e405c2084d50cf22d32f33c337ab9373c181ab278bd4fd7e91673e2f44eb7a76",
     "popup.html": "9b28a04cda4233c34e190fd56c965e6789d70032729cb730fdfda2f7c544ea28",
     "popup.js": "67fa44852bd9cd4401c357ebe0fedabd96690fa0ea54b62ad580d574f911d7e7"
   },
-  "treeSha256": "9b84da975192b51b0f6aa0a0039eb0605c78a73d44fe0cfb5071990bba303afb"
+  "treeSha256": "aac21509fa5af42654dd07a7533e8bc2d597275c7cee7beca7fe6073e118ec9d"
 }

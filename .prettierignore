@@ -8,3 +8,5 @@ build/
 *.d.ts.map
 *.js.map
 packages/browser/vendor/
+# The Dexter gesture bench pages, byte for byte (tests/user-gestures.real.test.ts serves them).
+packages/browser/tests/fixtures/gestures/

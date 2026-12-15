@@ -17,11 +17,13 @@ import type {
   InvocationContext,
   RuntimeExecuteFn,
 } from './contracts.js';
-import { DecideError, type Decider } from './engine/decider.js';
+import { DecideError, hedgeStats, type Decider } from './engine/decider.js';
 import { describeElement } from './engine/offers.js';
-import { LiveTools, type Kind as LiveKind } from './live/live.js';
+import { LiveTools, type Kind as LiveKind, type LiveTaskInput } from './live/live.js';
 import { markTextScript, type MarkTextResult } from './page/mark-text.js';
 import { runTask, type EngineSettings, type TaskInput } from './engine/task.js';
+import { ScriptStore } from './engine/scripts.js';
+import { siteOf } from './engine/guards.js';
 import { speedSettings, type SpeedConfiguration } from './engine/speed-settings.js';
 import { DESCRIPTORS } from './descriptors.js';
 import { defaultArtifactRoot, Lifecycle } from './lifecycle.js';
@@ -48,8 +50,15 @@ export interface BrowserConfiguration
     SpeedConfiguration,
     HandsConfiguration {
   readonly artifactDir?: string;
+  /** Where site scripts are kept (default: MARSHAL_BROWSER_SCRIPTS_DIR, else ~/.marshal/browser/scripts). */
+  readonly scriptsDir?: string;
   /** The model that writes the pointer instruction when the host's default schema model refuses. */
   readonly pointerModel?: string;
+  /**
+   * Offer the Dexter mouse model (`pointer`) to browser.task's decision and to Live's single-step tools. Off by default:
+   * 84 bench runs with gestures by code never chose it, and a wrong pick costs about 10 s and 2.7 GB to start it.
+   */
+  readonly pointerOffer?: boolean;
   readonly minConfidence?: number;
   readonly maxSteps?: number;
   readonly wallMs?: number;
@@ -93,6 +102,8 @@ export class BrowserService {
   private readonly live: LiveTools;
   /** The mouse model (src/hands): browser.task's `pointer` action and browser.session.act {kind: pointer}. */
   private readonly hands: DexterHands;
+  /** Site scripts saved by tasks that ended done (configuration scriptsDir), replayed before deciding. */
+  private readonly scripts: ScriptStore;
 
   constructor(
     private readonly deciderFor: (context?: InvocationContext) => Decider,
@@ -101,6 +112,7 @@ export class BrowserService {
     appDeps: Partial<AppServiceDeps> = {},
     execute?: RuntimeExecuteFn,
   ) {
+    this.scripts = new ScriptStore(configuration.scriptsDir);
     this.launcher = new ChromeLauncher(configuration);
     this.hands = new DexterHands(configuration);
     this.apps = new AppService({
@@ -123,6 +135,16 @@ export class BrowserService {
     this.live = new LiveTools({
       invoke: async (name, args) =>
         (await this.invoke(name, args)).output as Record<string, unknown>,
+      startTask: (input, context) =>
+        this.startLiveTask(input, context as InvocationContext | undefined),
+      taskResult: async (taskId) => {
+        const entry = this.lifecycle.tasks.get(taskId);
+        return entry ? entry.done : { ok: false, status: 'failed', error: 'no such task' };
+      },
+      cancelTask: async (taskId) => {
+        await this.lifecycle.tasks.cancel(taskId);
+      },
+      scriptsFor: (url) => this.scriptsFor(url),
       markText: async (id, text) => {
         const session = this.sessions.get(id);
         if (!session || session.tab.isClosed) return { found: false };
@@ -219,7 +241,12 @@ export class BrowserService {
         case 'browser.status':
           return { output: await this.status(decider, bridge) };
         case 'browser.live.tools':
-          return { output: this.live.spec(args['kind'] === 'app' ? 'app' : 'browser') };
+          return {
+            output: this.live.spec(args['kind'] === 'app' ? 'app' : 'browser', {
+              steps: args['steps'] === true,
+              pointer: this.configuration.pointerOffer === true,
+            }),
+          };
         case 'browser.live.tool':
           return {
             output: await this.live.run(
@@ -230,6 +257,7 @@ export class BrowserService {
                 string,
                 unknown
               >,
+              context,
             ),
           };
         case 'browser.chrome.install':
@@ -331,6 +359,50 @@ export class BrowserService {
     }
   }
 
+  /**
+   * Live's `do` and `run`: the browser.task engine on the session's own tab (or app window), registered like any
+   * task, so browser.task.cancel, Live's `stop` and the call's end all reach the same AbortSignal.
+   */
+  private async startLiveTask(
+    input: LiveTaskInput,
+    context?: InvocationContext,
+  ): Promise<{ readonly taskId: string } | { readonly error: string }> {
+    const decider = this.deciderFor(context);
+    const args: Record<string, unknown> = {
+      sessionId: input.sessionId,
+      goal: input.goal,
+      values: input.values,
+      ...(input.script ? { script: input.script } : {}),
+      wait: false,
+    };
+    if (this.apps.owns(input.sessionId)) {
+      const goal = input.goal.trim();
+      if (goal.length < 3) return { error: 'goal is required' };
+      const entry = this.lifecycle.tasks.start(goal, (task) =>
+        this.apps.task(args, decider, goal, task.controller.signal),
+      );
+      return { taskId: entry.id };
+    }
+    const started = await this.task(args, decider, this.bridgeFor?.(context));
+    return typeof started['taskId'] === 'string'
+      ? { taskId: started['taskId'] }
+      : {
+          error:
+            typeof started['error'] === 'string'
+              ? started['error']
+              : typeof started['reason'] === 'string'
+                ? started['reason']
+                : 'the task did not start',
+        };
+  }
+
+  /** Saved site scripts for a page's site (Phase 4, engine/scripts.ts). */
+  private scriptsFor(url: string): readonly { readonly name: string; readonly goal: string }[] {
+    const site = siteOf(url);
+    if (!site) return [];
+    return this.scripts.forSite(site).map((script) => ({ name: script.name, goal: script.goal }));
+  }
+
   async status(decider: Decider, bridge?: BridgeClient): Promise<Record<string, unknown>> {
     const chrome = findChrome(this.configuration);
     const [decide, user] = await Promise.all([decider.probe(), userBrowserStatus(bridge)]);
@@ -348,7 +420,7 @@ export class BrowserService {
         user,
         await this.apps.readiness(),
       ],
-      decide,
+      decide: { ...decide, hedge: hedgeStats() },
       recorder: await this.lifecycle.recorderStatus(),
       hands: this.hands.status(),
       openSessions: [
@@ -521,9 +593,21 @@ export class BrowserService {
     decider: Decider,
     bridge?: BridgeClient,
   ): Promise<Record<string, unknown>> {
-    const goal = args['goal'];
+    const scriptName =
+      typeof args['script'] === 'string' && args['script'] ? args['script'] : undefined;
+    // A script named without a goal runs for the goal it was saved for.
+    const goal =
+      typeof args['goal'] === 'string' && args['goal'].trim().length >= 3
+        ? args['goal']
+        : scriptName
+          ? this.scripts.find(scriptName)?.goal
+          : undefined;
     if (typeof goal !== 'string' || goal.trim().length < 3)
-      throw new Error('BROWSER_BAD_INPUT: goal is required');
+      throw new Error(
+        scriptName
+          ? `BROWSER_BAD_INPUT: no saved script named "${scriptName}"`
+          : 'BROWSER_BAD_INPUT: goal is required',
+      );
     const on = typeof args['on'] === 'string' ? args['on'] : 'auto';
     if (on !== 'auto' && on !== 'managed' && on !== 'user') {
       return {
@@ -676,7 +760,9 @@ export class BrowserService {
         {
           target: tab,
           decider,
-          ...(pointerCapable(tab) && this.hands.status().available
+          ...(this.configuration.pointerOffer === true &&
+          pointerCapable(tab) &&
+          this.hands.status().available
             ? {
                 hands: (instruction: string, end?: 'release' | 'status') =>
                   this.hands.run(tab, { instruction, ...(end ? { end } : {}) }),
@@ -686,6 +772,7 @@ export class BrowserService {
               }
             : {}),
           saveShot: (shot, label) => this.save(shot, taskId, label),
+          ...(args['scripts'] === false ? {} : { scripts: this.scripts }),
           keepStepShots: this.configuration.keepStepShots === true,
           settings,
           signal,
@@ -710,6 +797,9 @@ export class BrowserService {
             : {}),
           vision,
           ...(startPageAnswers ? { startPageAnswers } : {}),
+          ...(typeof args['script'] === 'string' && args['script']
+            ? { script: args['script'] }
+            : {}),
         },
       );
       const artifacts = [...result.artifacts];

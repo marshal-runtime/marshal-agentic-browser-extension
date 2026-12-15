@@ -146,6 +146,21 @@ export function maskValues(text: string, values: Readonly<Record<string, string>
   return out;
 }
 
+/**
+ * The goal as the decision reads it: a value's text written into the goal (Live's do writes it there) reads as
+ * `the value "<name>"`, the words a goal uses when it names the value, quotes around the text dropped. With the text
+ * masked as ⟨value name⟩ instead, `done` came back less sure on the same page (form fixture, 4 runs each: done
+ * 0.58-0.86 and one low_confidence, against 0.88-0.92 with the goal naming the value).
+ */
+export function maskGoal(goal: string, values: Readonly<Record<string, string>>): string {
+  let out = goal;
+  for (const [name, value] of maskable(values)) {
+    const named = `the value "${name}"`;
+    out = out.split(`"${value}"`).join(named).split(value).join(named);
+  }
+  return out;
+}
+
 /** Puts the values back into data the model extracted from masked text (strings at any depth). */
 export function unmaskValues(data: unknown, values: Readonly<Record<string, string>>): unknown {
   if (typeof data === 'string') {
@@ -232,7 +247,12 @@ export function buildOffers(snapshot: Snapshot, context: OfferContext): Offer[] 
           action: `submit ${element.ref}`,
           kind: 'submit',
           element,
-          description: `press Enter in ${described}`,
+          // A field in no form (the snapshot knows every form's fields) submits nothing on Enter by itself: said as a
+          // typed fact, since a page script may still handle the key (warm form run: Enter there, then unsure).
+          description:
+            snapshot.formActionsKnown === true && !element.formAction
+              ? `press Enter in ${described} (it is in no form: Enter does something only if the page's own script handles the key)`
+              : `press Enter in ${described}`,
         });
       }
       continue;

@@ -429,6 +429,7 @@ export class AppService {
     args: Record<string, unknown>,
     decider: Decider,
     goal: string,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const existing = typeof args['sessionId'] === 'string' ? this.session(args['sessionId']) : null;
     const started = existing ?? (await this.start(args));
@@ -453,6 +454,7 @@ export class AppService {
           keepStepShots: configuration.keepStepShots === true,
           settings,
           instructions: APP_INSTRUCTIONS,
+          ...(signal ? { signal } : {}),
           ...(this.deps.sleep ? { sleep: this.deps.sleep } : {}),
         },
         {

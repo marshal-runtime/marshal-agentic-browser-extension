@@ -3,6 +3,7 @@
 
 import { blurSecrets, focusInFrame, isSecretField, locateRef, pageHasText, pasteSecret, readFocused, readSecretSource, selectFocusedContent, snapshotPage, unblurSecrets, writeClipboard } from "./page.js";
 import { SITE_INSTALL } from "./install-channel.js";
+import { createGestures } from "./gestures.js";
 
 // The local socket reaches a Marshal on this machine (developers). A store install (update_url) and a download from the Marley site
 // (SITE_INSTALL, set by the site's packager) skip it and pair only with production.
@@ -73,7 +74,8 @@ async function openSocket() {
   ws.onopen = () => {
     backoffMs = 1000;
     lastError = null;
-    ws.send(JSON.stringify({ type: "hello", extensionVersion: chrome.runtime.getManifest().version, userAgent: navigator.userAgent, groupTitle: GROUP_TITLE }));
+    // capabilities: the verbs this build answers, so the bridge knows at connect what it may ask (an older build lists none).
+    ws.send(JSON.stringify({ type: "hello", extensionVersion: chrome.runtime.getManifest().version, userAgent: navigator.userAgent, groupTitle: GROUP_TITLE, capabilities: Object.keys(HANDLERS) }));
     clearInterval(pingTimer);
     pingTimer = setInterval(() => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "ping" })), PING_MS);
     updateBadge();
@@ -91,6 +93,8 @@ async function openSocket() {
     lastError = `cannot reach ${bridgeUrl}`;
   };
   ws.onclose = () => {
+    // A drag held for the bridge is never left down when the bridge is gone.
+    gestureKit.cancelAll();
     if (socket !== ws) return;
     socket = null;
     clearInterval(pingTimer);
@@ -100,6 +104,7 @@ async function openSocket() {
 }
 
 function disconnect() {
+  gestureKit.cancelAll();
   clearTimeout(reconnectTimer);
   clearInterval(pingTimer);
   if (socket) {
@@ -429,15 +434,18 @@ const HANDLERS = {
     return { closed: true, tabId };
   },
 
-  async snapshot({ tabId, maxText = 6000, maxElements = 200 }) {
+  async snapshot({ tabId, maxText = 6000, maxElements = 200, gestures = false }) {
     await marleyTab(tabId);
-    return { tabId, ...(await inPage(tabId, snapshotPage, maxText, maxElements)) };
+    const page = await inPage(tabId, snapshotPage, maxText, maxElements);
+    // gestures: what each element listens for, slider ranges, and the elements with no role the page answers to (gestures.js).
+    return { tabId, ...(gestures === true ? await gestureKit.withGestures(tabId, page, maxElements) : page) };
   },
 
   async screenshot({ tabId }) {
     await marleyTab(tabId);
     const metrics = await cdp(tabId, "Page.getLayoutMetrics");
-    const shot = await cdp(tabId, "Page.captureScreenshot", { format: "png" });
+    // A background tab draws no frames of its own; the capture waited 3-27 s for one in Chrome for Testing.
+    const shot = await gestureKit.whileDrawing(tabId, () => cdp(tabId, "Page.captureScreenshot", { format: "png" }));
     const viewport = metrics.cssVisualViewport ?? metrics.visualViewport;
     return { tabId, data: shot.data, width: Math.round(viewport.clientWidth), height: Math.round(viewport.clientHeight) };
   },
@@ -536,6 +544,10 @@ const HANDLERS = {
   // store:strip-end
 };
 
+// Mouse gestures (gestures.js) for the local bridge only: CLOUD_METHODS below does not list them.
+const gestureKit = createGestures({ cdp, marleyTab, inPage, locateRef, isSecretField, pressKey, sleep, codeError });
+Object.assign(HANDLERS, gestureKit.handlers);
+
 // ---------- Marley cloud (pairing from the Marley site, then one WebSocket to Marley's browser relay) ----------
 // The site hands over a pairing token and the relay's address once (chrome.runtime.sendMessage from one of PAIR_ORIGINS, which the
 // manifest's externally_connectable also limits). The extension keeps one WebSocket open to that relay; Marley's steps arrive on it and
@@ -624,7 +636,9 @@ async function runCloudCommand(cloud, command) {
     if (!enabled || current?.token !== cloud.token) throw codeError("browser-off", "The owner switched off Marley's use of this browser.");
     if (!CLOUD_METHODS.has(command.method)) throw codeError("unknown-method", `Marley cannot run ${command.method} here`);
     // Marley never types a secret: the owner signs in and enters codes themselves (the prompt hands the tab to them).
-    const params = command.params ?? {};
+    const params = { ...(command.params ?? {}) };
+    // The gesture rows of a snapshot are for the local bridge; the cloud path keeps its snapshot as it was.
+    if (command.method === "snapshot") delete params.gestures;
     const result = command.method === "type" ? await cloudType(params) : command.method === "screenshot" ? await cloudScreenshot(params) : null;
     if (command.method === "key" && [...String(params.key ?? "")].length === 1 && ((await inPage(params.tabId, isSecretField, null)) || (await inPage(params.tabId, focusInFrame)))) throw codeError("secret-field", SECRET_REFUSAL);
     body = { type: "result", id: command.id, ok: true, result: await scrub(result ?? (await HANDLERS[command.method](params))) };

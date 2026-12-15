@@ -92,6 +92,12 @@ interface HelperElement {
   readonly secure?: boolean;
   readonly ownerSignal?: string;
   readonly where?: string;
+  /** Accessibility action names the element offers. */
+  readonly actions?: readonly string[];
+  /** A slider or stepper: numeric bounds and value. */
+  readonly min?: number;
+  readonly max?: number;
+  readonly now?: number;
 }
 
 interface Entry {
@@ -123,10 +129,19 @@ const ROLE_NAMES: Readonly<Record<string, string>> = {
 };
 
 const TEXT_LIMIT = 6000;
+/** The node of the offered "open a window" action (an app with no window): the helper's reopen, not an element. */
+const REOPEN_NODE = 'reopen:';
 const OCR_MIN_CONFIDENCE = 0.3;
 
 export class AppTarget implements Target {
   readonly backend = 'app';
+  /**
+   * Gestures by Accessibility action, never by pointer: an element with AXShowMenu is offered right_click (its own menu
+   * opens), a slider or stepper with numeric bounds is offered set (AXValue, or AXIncrement/AXDecrement steps). The
+   * other gestures (double-click, drag, a click at a point, hover) have no Accessibility action: act() answers
+   * needsRealInput, which the engine turns into a stop that asks the owner.
+   */
+  readonly gestures = true;
   readonly description: string;
   private readonly entries = new Map<string, Entry>();
   private closed = false;
@@ -157,7 +172,12 @@ export class AppTarget implements Target {
 
   async snapshot(): Promise<Snapshot> {
     const allowReal = this.options.allowRealInput === true;
-    const raw = await this.helper({ op: 'snapshot', menus: allowReal }, 15_000);
+    // Menus that open on screen only with real input allowed; otherwise, when the app has no window, their commands, read
+    // and pressed with every menu closed (File > New). The helper lists those only without a window.
+    const raw = await this.helper(
+      { op: 'snapshot', menus: allowReal, menuCommands: !allowReal },
+      15_000,
+    );
     if (!raw.ok) throw new Error(`APP_SNAPSHOT_FAILED: ${raw.error ?? 'unknown error'}`);
     const window = raw['window'] as {
       title: string;
@@ -179,6 +199,26 @@ export class AppTarget implements Target {
       elements.push(element);
       this.entries.set(ref, { element, frame: [item.x, item.y, item.w, item.h], ocr: false });
     }
+    // A reopen is addressed to the bundle, so it is offered only when this is the one running copy.
+    const copies = typeof raw['copies'] === 'number' ? raw['copies'] : 0;
+    if (!window && copies === 1) {
+      // An app with no window still opens one the way a click on its Dock icon does (a reopen event; the app is not
+      // brought forward), so a goal that needs a document or the main window has a step to take.
+      const ref = `e${String(elements.length + 1)}`;
+      const element: SnapshotElement = {
+        ref,
+        role: 'app action',
+        label: `Open a window of ${this.options.app.name} (what a click on its Dock icon does)`,
+        tag: 'reopen',
+        type: '',
+        kind: 'click',
+        where: 'Dock',
+        box: [0, 0, 0, 0],
+        node: REOPEN_NODE,
+      };
+      elements.push(element);
+      this.entries.set(ref, { element, frame: [0, 0, 0, 0], ocr: false });
+    }
     let text = typeof raw['text'] === 'string' ? raw['text'] : '';
     if (this.options.ocr && window && this.labelled(elements) < (this.options.ocrBelow ?? 8)) {
       text = await this.addOcr(elements, text, origin, allowReal);
@@ -188,7 +228,14 @@ export class AppTarget implements Target {
     return {
       url: `app://${this.options.app.bundleId}/${encodeURIComponent(window?.title ?? '')}`,
       title,
-      text: window ? this.lastText : `${this.options.app.name} has no open window.`,
+      text: window
+        ? this.lastText
+        : `${this.options.app.name} has no open window. Its menu commands are listed (Menu > Item)` +
+          (copies === 1
+            ? ', and opening a window the way its Dock icon does.'
+            : `; opening a window the way its Dock icon does is not offered, because ${String(copies)} copies of it are running and that would reach whichever copy the system picks.`),
+      // Nothing loads in an app with no window: its state is complete as read.
+      ...(window ? {} : { ready: true }),
       elements,
       canScrollDown: raw['canScrollDown'] === true,
       canScrollUp: raw['canScrollUp'] === true,
@@ -263,6 +310,17 @@ export class AppTarget implements Target {
         if (!entry) return { ok: false, error: `unknown ref ${action.ref}: take a new snapshot` };
         if (entry.element.secret === true)
           return { ok: false, error: 'a password field is never touched' };
+        if (entry.element.node === REOPEN_NODE) {
+          if (action.kind !== 'click') return { ok: false, error: 'opening a window is a click' };
+          const reopened = await this.helper({ op: 'reopen' }, 15_000);
+          if (!reopened.ok) return outcomeOf(reopened);
+          return reopened['window']
+            ? { ok: true }
+            : {
+                ok: false,
+                error: `${this.options.app.name} opened no window when asked as its Dock icon asks`,
+              };
+        }
         if (entry.ocr) {
           if (action.kind !== 'click')
             return { ok: false, error: 'text read from the screen cannot be typed into' };
@@ -295,6 +353,34 @@ export class AppTarget implements Target {
         return outcomeOf(
           await this.helper({ op: 'scroll', direction: action.direction, allowRealInput }),
         );
+      case 'right_click':
+      case 'set_value': {
+        const entry = this.entries.get(action.ref);
+        if (!entry) return { ok: false, error: `unknown ref ${action.ref}: take a new snapshot` };
+        if (entry.ocr || entry.element.secret === true)
+          return {
+            ok: false,
+            needsRealInput: true,
+            error: 'only a real pointer reaches this element',
+          };
+        return outcomeOf(
+          await this.helper(
+            action.kind === 'right_click'
+              ? { op: 'perform', nodeId: entry.element.node, action: 'AXShowMenu' }
+              : { op: 'setNumber', nodeId: entry.element.node, value: action.value },
+          ),
+        );
+      }
+      case 'double_click':
+      case 'click_at':
+      case 'drag':
+      case 'drag_move':
+        // No Accessibility action does these: only the real pointer could, and the engine asks the owner first.
+        return {
+          ok: false,
+          needsRealInput: true,
+          error: `${action.kind} needs the real pointer: no Accessibility action does it`,
+        };
       case 'wait':
         await (this.options.sleep ?? defaultSleep)(Math.min(Math.max(action.ms, 0), 10_000));
         return { ok: true };
@@ -317,7 +403,8 @@ export class AppTarget implements Target {
       const entry = this.entries.get(element.ref);
       if (!entry) return [];
       const [x, y, w, h] = entry.frame;
-      return [{ ref: element.ref, x, y, w, h }];
+      // A menu command has no place on screen (its menu is closed): nothing to mark.
+      return w > 0 && h > 0 ? [{ ref: element.ref, x, y, w, h }] : [];
     });
     const response = await this.helper(
       {
@@ -373,6 +460,12 @@ function toElement(
     box: [item.x - origin.x, item.y - origin.y, item.w, item.h],
     node: item.id,
     ...(item.ownerSignal ? { ownerSignal: item.ownerSignal } : {}),
+    ...(!secure && item.actions?.includes('AXShowMenu')
+      ? { gestures: ['contextmenu' as const] }
+      : {}),
+    ...(typeof item.min === 'number' && typeof item.max === 'number' && typeof item.now === 'number'
+      ? { range: { min: item.min, max: item.max, step: 0, now: item.now } }
+      : {}),
   };
 }
 

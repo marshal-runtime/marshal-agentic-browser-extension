@@ -46,6 +46,10 @@ func handleSnapshot(_ request: [String: Any]) -> [String: Any] {
   let debug = request["debug"] as? Bool ?? false
   // Menus open on screen when pressed, so they are offered only when the caller allowed taking focus.
   let menus = request["menus"] as? Bool ?? false
+  // Without that, and only when the app has no window: the menus' commands, read and pressed with every menu closed
+  // (Snapshot.menuCommands). Beside a window they are not listed: Empty Trash or Move to Trash one press away from a
+  // pick-one decision is a separate change with its own proof.
+  let menuCommands = request["menuCommands"] as? Bool ?? false
 
   // Always one named process: never "whatever is frontmost".
   guard let pid, let app = Apps.resolve(bundleId: nil, pid: pid) else {
@@ -54,6 +58,10 @@ func handleSnapshot(_ request: [String: Any]) -> [String: Any] {
   let resolvedPid = Int(app.processIdentifier)
   var appElement = AXUIElementCreateApplication(app.processIdentifier)
   let isFirstSnapshot = !manualAccessibilityEnabledPids.contains(resolvedPid)
+  func menuList(hasWindow: Bool) -> [SnapshotElement] {
+    menus ? Snapshot.menuBar(appElement: appElement, cache: cache)
+      : menuCommands && !hasWindow ? Snapshot.menuCommands(appElement: appElement, cache: cache) : []
+  }
 
   func walkOnce(_ app: AXUIElement) -> (WalkResult, (element: AXUIElement, title: String, frame: CGRect))? {
     guard let win = Snapshot.window(for: app) else { return nil }
@@ -75,14 +83,14 @@ func handleSnapshot(_ request: [String: Any]) -> [String: Any] {
     // still needs something actionable, so fall back to the app's menu bar
     // instead of hard-erroring - "File > New Window" etc. is always reachable.
     cache.reset()
-    let menuElements = menus ? Snapshot.menuBar(appElement: appElement, cache: cache) : []
+    let menuElements = menuList(hasWindow: false)
     func menuElementJson(_ e: SnapshotElement) -> [String: Any] {
       [
         "id": e.id, "role": e.role, "label": e.label,
         "x": Int(e.frame.origin.x), "y": Int(e.frame.origin.y),
         "w": Int(e.frame.width), "h": Int(e.frame.height),
         "offscreen": false, "enabled": e.enabled, "editable": false,
-        "actions": e.actions, "where": "top",
+        "actions": e.actions, "where": e.frame.isEmpty ? "menu bar" : "top",
       ]
     }
     let elements = menuElements.map(menuElementJson)
@@ -97,6 +105,8 @@ func handleSnapshot(_ request: [String: Any]) -> [String: Any] {
       "app": ["bundleId": app.bundleIdentifier ?? "", "name": app.localizedName ?? "", "pid": Int(app.processIdentifier)],
       "window": NSNull(),
       "reason": "no-window",
+      // Running copies of this bundle: a reopen goes through the bundle, so with more than one it may reach another copy.
+      "copies": Apps.copies(of: app),
       "focused": NSNull(),
       "text": text,
       "elements": elements,
@@ -175,6 +185,11 @@ func handleSnapshot(_ request: [String: Any]) -> [String: Any] {
       obj.removeValue(forKey: "value")
     }
     if let signal = e.ownerSignal { obj["ownerSignal"] = signal }
+    if let range = e.range {
+      obj["min"] = range.min
+      obj["max"] = range.max
+      obj["now"] = range.now
+    }
     return obj
   }
 
@@ -184,12 +199,12 @@ func handleSnapshot(_ request: [String: Any]) -> [String: Any] {
       "x": Int(e.frame.origin.x), "y": Int(e.frame.origin.y),
       "w": Int(e.frame.width), "h": Int(e.frame.height),
       "offscreen": false, "enabled": e.enabled, "editable": false,
-      "actions": e.actions, "where": "top",
+      "actions": e.actions, "where": e.frame.isEmpty ? "menu bar" : "top",
     ]
   }
   // Menu bar candidates are appended AFTER the final walkOnce's cache.reset(),
   // so their registered ids never collide with window-content element ids.
-  let menuElements = menus ? Snapshot.menuBar(appElement: appElement, cache: cache).map(menuElementJson) : []
+  let menuElements = menuList(hasWindow: true).map(menuElementJson)
   let elements = result.onScreen.map(elementJson) + result.offScreen.map(elementJson) + menuElements
   let markerList: [Any] = [
     app.bundleIdentifier ?? "", win.title, [win.frame.minX, win.frame.minY, win.frame.width, win.frame.height],
@@ -243,7 +258,10 @@ func outcomeResponse(_ id: Any?, _ outcome: Actions.Outcome, failure: String) ->
 
 /// Ops that act on the target app. In background mode an action must never bring the target forward; if the target
 /// came to the front anyway, the response says so (targetCameForward) so the caller treats it as a bug.
-let actingOps: Set<String> = ["press", "setValue", "confirm", "clickAt", "keys"]
+let actingOps: Set<String> = ["press", "setValue", "confirm", "clickAt", "keys", "perform", "setNumber"]
+
+/// Accessibility actions the `perform` op may run: each acts on the element itself, moves no pointer and posts no key.
+let performable: Set<String> = ["AXShowMenu", "AXIncrement", "AXDecrement", "AXPress", "AXConfirm", "AXPick"]
 
 func handleRequest(_ request: [String: Any]) -> [String: Any] {
   let op = request["op"] as? String ?? ""
@@ -291,6 +309,18 @@ func dispatch(_ request: [String: Any]) -> [String: Any] {
       payload["window"] = NSNull()
     }
     return okResponse(id, payload)
+  case "reopen":
+    // The Dock icon's click (a reopen event) without activating the app: background-safe, so no opt-in.
+    guard let pid else { return errorResponse(id, "missing \"pid\"") }
+    let result = Apps.reopen(pid: pid)
+    guard result.found else { return errorResponse(id, "no running app with that pid") }
+    guard result.copies == 1 else {
+      return errorResponse(id, "\(result.copies) copies of this app are running: a reopen goes to the bundle and could reach another copy")
+    }
+    let window: Any = result.window.map {
+      ["title": $0.title, "x": Int($0.frame.minX), "y": Int($0.frame.minY), "w": Int($0.frame.width), "h": Int($0.frame.height)] as [String: Any]
+    } ?? NSNull()
+    return okResponse(id, ["window": window])
   case "find":
     return Find.handle(request, cache: cache)
   case "read":
@@ -311,6 +341,50 @@ func dispatch(_ request: [String: Any]) -> [String: Any] {
       return outcomeResponse(
         id, Actions.setValue(element, text: text, policy: policy, pid: pid_t(pid)), failure: "setValue failed")
     }
+  case "perform":
+    // One Accessibility action by name (AXShowMenu opens the element's own menu: the right-click gesture without a
+    // pointer). Never falls back to real input: an element without the action answers needsRealInput.
+    guard let nodeId = request["nodeId"] as? String else { return errorResponse(id, "missing \"nodeId\"") }
+    guard let action = request["action"] as? String, performable.contains(action) else {
+      return errorResponse(id, "action must be one of \(performable.sorted().joined(separator: ", "))")
+    }
+    guard let element = cache.resolve(nodeId) else { return errorResponse(id, "unknown element \(nodeId)") }
+    guard AXAttr.actionNames(element).contains(action) else {
+      return outcomeResponse(
+        id, Actions.Outcome(ok: false, needsRealInput: true, detail: "the element has no \(action)"),
+        failure: "the element has no \(action)")
+    }
+    let result = AXUIElementPerformAction(element, action as CFString)
+    if result == .success || result == .cannotComplete { return okResponse(id) }
+    return errorResponse(id, "\(action) failed: \(axErrorName(result))")
+  case "setNumber":
+    // A slider or stepper set to a number: AXValue when it is settable, else AXIncrement/AXDecrement one step at a
+    // time until the value reaches or passes the target (at most 200 steps). No pointer, no keys.
+    guard let nodeId = request["nodeId"] as? String else { return errorResponse(id, "missing \"nodeId\"") }
+    guard let target = (request["value"] as? NSNumber)?.doubleValue else { return errorResponse(id, "missing \"value\"") }
+    guard let element = cache.resolve(nodeId) else { return errorResponse(id, "unknown element \(nodeId)") }
+    if AXAttr.isSettable(element, kAXValueAttribute as String),
+      AXAttr.set(element, kAXValueAttribute as String, NSNumber(value: target))
+    {
+      return okResponse(id, ["now": AXAttr.double(element, kAXValueAttribute as String) ?? target])
+    }
+    let actions = AXAttr.actionNames(element)
+    guard actions.contains("AXIncrement"), actions.contains("AXDecrement"),
+      var now = AXAttr.double(element, kAXValueAttribute as String)
+    else {
+      return outcomeResponse(
+        id, Actions.Outcome(ok: false, needsRealInput: true, detail: "the value is not settable and has no steps"),
+        failure: "the value is not settable and has no steps")
+    }
+    let up = target > now
+    for _ in 0..<200 {
+      if up ? now >= target : now <= target { break }
+      guard AXAttr.perform(element, action: up ? "AXIncrement" : "AXDecrement"),
+        let next = AXAttr.double(element, kAXValueAttribute as String), next != now
+      else { break }
+      now = next
+    }
+    return okResponse(id, ["now": now])
   case "clickAt":
     // A point with no Accessibility element behind it (an OCR-only target): only a real click can reach it.
     guard let pid else { return errorResponse(id, "missing \"pid\"") }
