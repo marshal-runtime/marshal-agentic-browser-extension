@@ -711,6 +711,10 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
       stopped: { type: 'boolean' },
       script: { type: 'object' },
       scripts: { type: 'array', items: { type: 'object' } },
+      taskId: {
+        type: 'string',
+        description: 'do / run: the engine task, for browser.task.get (its full trace).',
+      },
     }),
   },
   ...LIFECYCLE_DESCRIPTORS,

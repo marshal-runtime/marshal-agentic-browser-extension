@@ -524,7 +524,7 @@ export class LiveTools {
     } finally {
       if (this.running.get(sessionId) === started.taskId) this.running.delete(sessionId);
     }
-    return this.answer(sessionId, result);
+    return { ...(await this.answer(sessionId, result)), taskId: started.taskId };
   }
 
   /** What do / run answer: the status as a typed field, the steps in plain words, and the page as it now stands. */
