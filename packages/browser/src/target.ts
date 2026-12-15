@@ -31,6 +31,18 @@ export interface SnapshotElement {
   readonly near?: string;
   /** Viewport coordinates [x, y, w, h]. */
   readonly box?: readonly [number, number, number, number];
+  /**
+   * Mouse gestures the page listens for on this element, read from its event listeners (CDP
+   * DOMDebugger.getEventListeners), its on* handlers, `draggable` and its cursor: a typed signal, never label words.
+   */
+  readonly gestures?: readonly Gesture[];
+  /** A slider (a range input or role=slider): its bounds and value as numbers. */
+  readonly range?: {
+    readonly min: number;
+    readonly max: number;
+    readonly step: number;
+    readonly now: number;
+  };
   /** For `select`: the option values with their labels. */
   readonly options?: readonly { readonly value: string; readonly label: string }[];
   /** Backend-private address of the element (a DOM path for a page, an AX id for an app). */
@@ -58,6 +70,15 @@ export interface Snapshot {
   readonly formActionsKnown?: boolean;
 }
 
+/** What the page listens for on an element (SnapshotElement.gestures). */
+export type Gesture = 'click' | 'dblclick' | 'contextmenu' | 'hover' | 'drag';
+
+/** A point in the page's viewport, in CSS pixels. */
+export interface ViewportPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
 export type TargetAction =
   | { readonly kind: 'click'; readonly ref: string }
   | { readonly kind: 'type'; readonly ref: string; readonly text: string }
@@ -73,7 +94,41 @@ export type TargetAction =
   | { readonly kind: 'reload' }
   | { readonly kind: 'hover'; readonly ref: string }
   | { readonly kind: 'press'; readonly key: PressKey; readonly modifiers: readonly Modifier[] }
-  | { readonly kind: 'upload'; readonly ref: string; readonly paths: readonly string[] };
+  | { readonly kind: 'upload'; readonly ref: string; readonly paths: readonly string[] }
+  // Mouse gestures with real (CDP) mouse events, managed Chrome only; another backend answers `unsupported`.
+  | { readonly kind: 'double_click'; readonly ref: string }
+  | { readonly kind: 'right_click'; readonly ref: string }
+  /** A left click at a point in the viewport (a spot in a canvas or picture that has no element of its own). */
+  | { readonly kind: 'click_at'; readonly x: number; readonly y: number }
+  /**
+   * Presses on the element, moves with the button held to `to` (an element's centre or a viewport point) and releases.
+   * `hold`: the button stays down at `to`; finish with `drag_move` (release true). Nothing else runs while it is held.
+   */
+  | {
+      readonly kind: 'drag';
+      readonly ref: string;
+      readonly to: { readonly ref: string } | ViewportPoint;
+      readonly hold?: boolean;
+    }
+  /** Moves a held drag (see `drag` with hold) to a viewport point; `release` lets the button go there. */
+  | {
+      readonly kind: 'drag_move';
+      readonly x: number;
+      readonly y: number;
+      readonly release?: boolean;
+    }
+  /** Sets a slider (range input or role=slider) to a value with its own keys, as a person would. */
+  | { readonly kind: 'set_value'; readonly ref: string; readonly value: number };
+
+/** The action kinds that are mouse gestures (managed Chrome only). */
+export const GESTURE_KINDS: ReadonlySet<TargetAction['kind']> = new Set([
+  'double_click',
+  'right_click',
+  'click_at',
+  'drag',
+  'drag_move',
+  'set_value',
+]);
 
 /**
  * Named keys only. A printable character goes through `type` (which every backend checks against secret fields), so a
@@ -159,6 +214,23 @@ export interface ScreenshotOptions {
   readonly width?: number;
   /** JPEG quality, 0-100 (default 70). */
   readonly quality?: number;
+  /**
+   * A labelled grid drawn over a region of the viewport (CSS pixels), and only that region captured with its longer
+   * side scaled to `width` (default 768): what the engine points with (engine/point.ts). Managed only.
+   */
+  readonly grid?: {
+    readonly x: number;
+    readonly y: number;
+    readonly w: number;
+    readonly h: number;
+    readonly cols: number;
+    readonly rows: number;
+  };
+  /**
+   * Where the mouse is (viewport CSS pixels), drawn as a ring on the image: a held drag shows nothing at the pointer
+   * in a headless screenshot, so the look that places it would not see where it is (engine/point.ts). Managed only.
+   */
+  readonly pointer?: ViewportPoint;
   /** A region of the page in CSS pixels, captured at scale 1 even beyond the viewport (managed only). */
   readonly clip?: {
     readonly x: number;
@@ -345,4 +417,6 @@ export interface Target {
   panelInput?(input: PanelInput): Promise<ActOutcome>;
   /** One raw mouse event from the mouse model (managed only): never moves the real cursor. */
   pointerInput?(event: PointerEvent): Promise<void>;
+  /** True when the backend does the gesture kinds (GESTURE_KINDS) and `grid` screenshots: the engine offers them. */
+  readonly gestures?: boolean;
 }

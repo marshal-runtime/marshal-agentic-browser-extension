@@ -8,7 +8,7 @@ import { RESOLVE_PATH_SCRIPT } from './snapshot-walk.js';
 export const asExpression = (body: string): string => `(async () => {\n${body}\n})()`;
 
 /** Top-document viewport rect of an element, adding the offset of every same-origin iframe on its path. */
-const RECT_SCRIPT = `
+export const RECT_SCRIPT = `
 function __mbRect(path, el) {
   const r = el.getBoundingClientRect();
   let x = r.x, y = r.y;

@@ -26,6 +26,13 @@ import {
   selectScript,
 } from '../page/scripts.js';
 import { isRawSnapshot, toSnapshot } from '../page/to-snapshot.js';
+import {
+  drawGridScript,
+  drawPointerScript,
+  rectScript,
+  sliderScript,
+  sliderValueScript,
+} from '../page/gesture-scripts.js';
 import { isSecret } from '../engine/guards.js';
 import type {
   ActOutcome,
@@ -93,6 +100,34 @@ const STILL_MAX_CHARS = 2_800_000;
 const STILL_TIMEOUT_MS = 1_500;
 /** Frames are held back this long after the decision marks leave the page (a frame in flight may still show them). */
 const MARKS_GRACE_MS = 120;
+/**
+ * Listener types that tell the page reader what an element without a role answers to (snapshot-script.ts, e). Read
+ * with CDP DOMDebugger.getEventListeners over the whole document in one call (1-6 ms on the gesture fixtures).
+ */
+const LISTENER_GESTURES: Readonly<Record<string, string>> = {
+  click: 'click',
+  mouseup: 'click',
+  pointerup: 'click',
+  dblclick: 'dblclick',
+  contextmenu: 'contextmenu',
+  mouseenter: 'hover',
+  mouseover: 'hover',
+  pointerenter: 'hover',
+  pointerover: 'hover',
+  mousedown: 'drag',
+  pointerdown: 'drag',
+  touchstart: 'drag',
+  dragstart: 'drag',
+};
+/** Elements whose listeners are handed to the page reader at most (a page of thousands of handlers stays bounded). */
+const LISTENER_NODES_MAX = 400;
+/** Moves between the press and the release of a drag, and the pause between them (pages that read moves per frame). */
+const DRAG_STEPS = 8;
+const DRAG_STEP_MS = 12;
+/** Key presses a slider gets at most to reach its value. */
+const SLIDER_KEYS_MAX = 400;
+/** Width Chrome gives a range input's thumb (the click that brings a far value close before the keys finish it). */
+const RANGE_THUMB = 16;
 const LOG_LIMIT = 1_000;
 const LOG_TEXT = 2_000;
 const LOG_URL = 1_000;
@@ -166,6 +201,10 @@ export class ManagedTab implements Target {
   private marking = 0;
   private marksUntil = 0;
   private lastPointer: PointerMark | null = null;
+  /** The managed tab does every gesture kind and the pointing grid (target.ts GESTURE_KINDS). */
+  readonly gestures = true;
+  /** A drag whose button is still down (drag with hold), and Chrome's drag data when it intercepted an HTML drag. */
+  private held: { x: number; y: number; data?: Record<string, unknown> } | null = null;
   private hub: ScreencastHub | null = null;
   private dialog: PageDialog | null = null;
   private readonly dialogWaiters = new Set<(dialog: PageDialog) => void>();
@@ -715,12 +754,75 @@ export class ManagedTab implements Target {
       await this.domQuiet();
     }
     const navigations = this.navigations;
+    await this.listenerHints();
     const raw = await this.evaluate(SNAPSHOT_SCRIPT);
     if (!isRawSnapshot(raw))
       throw new Error('BROWSER_SNAPSHOT_FAILED: the snapshot script returned no page');
     this.last = toSnapshot(raw);
     this.snapshotNavigations.set(this.last, navigations);
     return this.last;
+  }
+
+  /**
+   * Hands the snapshot script what each element listens for (window.__mjevHints, a Map the script reads once and
+   * deletes): one DOMDebugger.getEventListeners over the document, then the listening elements resolved by backend id.
+   * Optional: when any of it fails the page reader still has the on* handlers and the cursor.
+   */
+  private async listenerHints(): Promise<void> {
+    const group = 'mjev-hints';
+    try {
+      const doc = await this.send('Runtime.evaluate', {
+        expression: 'document',
+        returnByValue: false,
+        objectGroup: group,
+      });
+      const objectId = (doc['result'] as { objectId?: string } | undefined)?.objectId;
+      if (!objectId) return;
+      const found = await this.send('DOMDebugger.getEventListeners', {
+        objectId,
+        depth: -1,
+        pierce: true,
+      });
+      const byNode = new Map<number, Set<string>>();
+      for (const listener of (found['listeners'] as
+        | { type?: string; backendNodeId?: number }[]
+        | undefined) ?? []) {
+        const gesture = listener.type ? LISTENER_GESTURES[listener.type] : undefined;
+        if (!gesture || typeof listener.backendNodeId !== 'number') continue;
+        if (!byNode.has(listener.backendNodeId) && byNode.size >= LISTENER_NODES_MAX) continue;
+        const set = byNode.get(listener.backendNodeId) ?? new Set<string>();
+        set.add(gesture);
+        byNode.set(listener.backendNodeId, set);
+      }
+      if (byNode.size === 0) return;
+      const entries = [...byNode.entries()];
+      const resolved = await Promise.all(
+        entries.map(([backendNodeId]) =>
+          this.send('DOM.resolveNode', { backendNodeId, objectGroup: group })
+            .then((answer) => (answer['object'] as { objectId?: string } | undefined)?.objectId)
+            .catch(() => undefined),
+        ),
+      );
+      const kept = entries.flatMap(([, gestures], index) => {
+        const id = resolved[index];
+        return id ? [{ id, gestures: [...gestures] }] : [];
+      });
+      if (kept.length === 0) return;
+      await this.send('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration:
+          'function(kinds, ...nodes) { const m = new Map(); nodes.forEach((n, i) => { if (n && n.nodeType === 1) m.set(n, kinds[i]); }); window.__mjevHints = m; return m.size; }',
+        arguments: [
+          { value: kept.map((entry) => entry.gestures) },
+          ...kept.map((entry) => ({ objectId: entry.id })),
+        ],
+        returnByValue: true,
+      });
+    } catch {
+      // the listener hints are an extra signal; the snapshot goes on without them
+    } finally {
+      await this.send('Runtime.releaseObjectGroup', { objectGroup: group }).catch(() => undefined);
+    }
   }
 
   private nodeOf(ref: string): string | null {
@@ -742,7 +844,19 @@ export class ManagedTab implements Target {
 
   private async perform(action: TargetAction): Promise<ActOutcome> {
     try {
+      // While a drag holds the button, only moving it (or letting it go) can happen: anything else would act mid-drag.
+      if (this.held && action.kind !== 'drag_move')
+        return {
+          ok: false,
+          error:
+            'drag-held: a drag holds the mouse button; finish it with drag_move (release: true)',
+        };
       switch (action.kind) {
+        case 'click_at':
+          return await this.settleAfter(() => this.clickAt(action.x, action.y));
+        case 'drag_move':
+          return await this.dragMove(action.x, action.y, action.release === true);
+
         case 'forward':
           return await this.settleAfter(
             () => this.evaluate('history.forward(); return true;'),
@@ -821,6 +935,22 @@ export class ManagedTab implements Target {
         }
         case 'upload':
           return await this.upload(node, action.paths);
+        case 'double_click':
+        case 'right_click': {
+          const at = await this.pointOf(node);
+          const button = action.kind === 'right_click' ? 'right' : 'left';
+          return await this.settleAfter(async () => {
+            await this.mouse('mouseMoved', at);
+            for (let count = 1; count <= (action.kind === 'double_click' ? 2 : 1); count += 1) {
+              await this.mouse('mousePressed', at, { button, clickCount: count });
+              await this.mouse('mouseReleased', at, { button, clickCount: count });
+            }
+          });
+        }
+        case 'drag':
+          return await this.drag(node, action.to, action.hold === true);
+        case 'set_value':
+          return await this.setValue(node, action.value);
         default:
           break;
       }
@@ -858,6 +988,242 @@ export class ManagedTab implements Target {
       button: 'left',
       clickCount: 1,
     });
+  }
+
+  /** One CDP mouse event at a viewport point (never the person's cursor); the live panel draws its pointer there. */
+  private async mouse(
+    type: 'mouseMoved' | 'mousePressed' | 'mouseReleased',
+    at: { x: number; y: number },
+    extra: { button?: 'left' | 'right'; buttons?: number; clickCount?: number } = {},
+  ): Promise<void> {
+    await this.send('Input.dispatchMouseEvent', { type, x: at.x, y: at.y, ...extra });
+    this.lastPointer = { x: at.x, y: at.y, at: Date.now() };
+  }
+
+  /** The element's centre, scrolled into view first when it is outside the viewport. */
+  private async pointOf(node: string): Promise<{ x: number; y: number }> {
+    const point = (await this.evaluate(pointScript(node))) as
+      | { ok: boolean; x?: number; y?: number; error?: string }
+      | undefined;
+    if (!point?.ok || point.x === undefined || point.y === undefined)
+      throw new Error(point?.error ?? 'element-gone');
+    return { x: point.x, y: point.y };
+  }
+
+  private async clickAt(x: number, y: number): Promise<void> {
+    if (!(x >= 0 && y >= 0 && x <= this.viewportWidth && y <= this.viewportHeight))
+      throw new Error(
+        `point-outside: (${String(Math.round(x))}, ${String(Math.round(y))}) is outside the viewport`,
+      );
+    const at = { x, y };
+    await this.mouse('mouseMoved', at);
+    await this.mouse('mousePressed', at, { button: 'left', buttons: 1, clickCount: 1 });
+    await this.mouse('mouseReleased', at, { button: 'left', buttons: 0, clickCount: 1 });
+  }
+
+  /** Moves with the button held, in small steps (an HTML drag that Chrome intercepted moves as drag events). */
+  private async moveHeld(
+    from: { x: number; y: number },
+    to: { x: number; y: number },
+    steps: number,
+  ): Promise<void> {
+    for (let index = 1; index <= steps; index += 1) {
+      const at = {
+        x: from.x + ((to.x - from.x) * index) / steps,
+        y: from.y + ((to.y - from.y) * index) / steps,
+      };
+      if (this.held?.data)
+        await this.send('Input.dispatchDragEvent', {
+          type: 'dragOver',
+          ...at,
+          data: this.held.data,
+        });
+      else await this.mouse('mouseMoved', at, { button: 'left', buttons: 1 });
+      if (this.held) this.held = { ...this.held, ...at };
+      await sleep(DRAG_STEP_MS);
+    }
+  }
+
+  /**
+   * Press on the element, move to `to` with the button down, release (or keep holding: `hold`). An HTML drag
+   * (draggable, dragstart) is intercepted (Input.setInterceptDrags) and finished with drag events, since a page never
+   * gets a native drag from synthetic mouse moves.
+   */
+  private async drag(
+    node: string,
+    to: { readonly ref: string } | { readonly x: number; readonly y: number },
+    hold: boolean,
+  ): Promise<ActOutcome> {
+    const from = await this.pointOf(node);
+    let target: { x: number; y: number };
+    if ('ref' in to) {
+      const toNode = this.nodeOf(to.ref);
+      if (!toNode) return { ok: false, error: `unknown ref ${to.ref} (take a new snapshot)` };
+      const rect = (await this.evaluate(rectScript(toNode))) as
+        | { ok: boolean; x?: number; y?: number; error?: string }
+        | undefined;
+      if (!rect?.ok || rect.x === undefined || rect.y === undefined)
+        return { ok: false, error: rect?.error ?? 'element-gone' };
+      target = { x: rect.x, y: rect.y };
+    } else target = { x: to.x, y: to.y };
+    if (
+      !(
+        target.x >= 0 &&
+        target.y >= 0 &&
+        target.x <= this.viewportWidth &&
+        target.y <= this.viewportHeight
+      )
+    )
+      return { ok: false, error: 'point-outside: the drop point is outside the viewport' };
+    const began = Date.now();
+    const navigations = this.navigations;
+    const moves = this.pageMoves;
+    await this.send('Input.setInterceptDrags', { enabled: true }).catch(() => undefined);
+    const intercepted = this.cdp.waitForEvent(
+      (event) => event.sessionId === this.sessionId && event.method === 'Input.dragIntercepted',
+      DRAG_STEPS * DRAG_STEP_MS + 400,
+    );
+    try {
+      await this.mouse('mouseMoved', from);
+      await this.mouse('mousePressed', from, { button: 'left', buttons: 1, clickCount: 1 });
+      this.held = { ...from };
+      // A first short move starts the page's drag (or Chrome's HTML drag, intercepted below).
+      const nudge = {
+        x: from.x + Math.sign(target.x - from.x || 1) * 6,
+        y: from.y + Math.sign(target.y - from.y) * 6,
+      };
+      await this.moveHeld(from, nudge, 2);
+      const drag = await Promise.race([intercepted.promise, sleep(30).then(() => null)]);
+      if (drag) {
+        this.held = { ...this.held, data: drag.params['data'] as Record<string, unknown> };
+        await this.send('Input.dispatchDragEvent', {
+          type: 'dragEnter',
+          ...nudge,
+          data: this.held.data,
+        });
+      } else intercepted.cancel();
+      await this.moveHeld(nudge, target, DRAG_STEPS);
+    } catch (error) {
+      await this.releaseHeld().catch(() => undefined);
+      throw error;
+    } finally {
+      await this.send('Input.setInterceptDrags', { enabled: false }).catch(() => undefined);
+    }
+    if (hold) return { ok: true };
+    await this.releaseHeld();
+    return this.settle(began, navigations, moves);
+  }
+
+  /** Lets go of a held drag where it is (a drop for an intercepted HTML drag). */
+  private async releaseHeld(): Promise<void> {
+    const held = this.held;
+    if (!held) return;
+    this.held = null;
+    const at = { x: held.x, y: held.y };
+    if (held.data)
+      await this.send('Input.dispatchDragEvent', { type: 'drop', ...at, data: held.data });
+    await this.mouse('mouseReleased', at, { button: 'left', buttons: 0, clickCount: 1 });
+  }
+
+  private async dragMove(x: number, y: number, release: boolean): Promise<ActOutcome> {
+    const held = this.held;
+    if (!held) return { ok: false, error: 'no-drag: no drag holds the mouse button' };
+    const to = {
+      x: Math.min(Math.max(x, 0), this.viewportWidth),
+      y: Math.min(Math.max(y, 0), this.viewportHeight),
+    };
+    const began = Date.now();
+    const navigations = this.navigations;
+    const moves = this.pageMoves;
+    const steps = Math.max(
+      2,
+      Math.min(DRAG_STEPS, Math.ceil(Math.hypot(to.x - held.x, to.y - held.y) / 20)),
+    );
+    await this.moveHeld({ x: held.x, y: held.y }, to, steps);
+    if (!release) {
+      await this.domQuiet();
+      return { ok: true };
+    }
+    await this.releaseHeld();
+    return this.settle(began, navigations, moves);
+  }
+
+  /**
+   * A slider set as a person would with the keyboard: focus it, then the arrow keys until it reads the value. A range
+   * input far from the value is first clicked near the value's spot on its track, so the keys only finish the job.
+   */
+  private async setValue(node: string, value: number): Promise<ActOutcome> {
+    const info = (await this.evaluate(sliderScript(node))) as
+      | {
+          ok: boolean;
+          error?: string;
+          native?: boolean;
+          min: number;
+          max: number;
+          step: number;
+          now: number;
+          box: [number, number, number, number];
+        }
+      | undefined;
+    if (!info?.ok) return { ok: false, error: info?.error ?? 'element-gone' };
+    if (!Number.isFinite(value)) return { ok: false, error: 'bad-value: not a number' };
+    const target = Math.min(Math.max(value, info.min), info.max);
+    const span = info.max - info.min;
+    const tolerance = info.step > 0 ? info.step / 2 : span / 1000;
+    const began = Date.now();
+    const navigations = this.navigations;
+    const moves = this.pageMoves;
+    await this.pointOf(node);
+    const read = async (): Promise<number> => {
+      const now = await this.evaluate(sliderValueScript(node));
+      return typeof now === 'number' ? now : Number.NaN;
+    };
+    let now = info.now;
+    if (info.native && span > 0 && info.step > 0 && Math.abs(target - now) / info.step > 20) {
+      const box =
+        (
+          (await this.evaluate(rectScript(node))) as
+            | { box?: [number, number, number, number] }
+            | undefined
+        )?.box ?? info.box;
+      const track = Math.max(box[2] - RANGE_THUMB, 1);
+      const at = {
+        x: box[0] + RANGE_THUMB / 2 + ((target - info.min) / span) * track,
+        y: box[1] + box[3] / 2,
+      };
+      await this.mouse('mouseMoved', at);
+      await this.mouse('mousePressed', at, { button: 'left', buttons: 1, clickCount: 1 });
+      await this.mouse('mouseReleased', at, { button: 'left', buttons: 0, clickCount: 1 });
+      now = await read();
+    }
+    const focused = (await this.evaluate(focusScript(node))) as { ok?: boolean } | undefined;
+    if (!focused?.ok) return { ok: false, error: 'element-gone' };
+    let previousGap = Number.POSITIVE_INFINITY;
+    for (let presses = 0; presses < SLIDER_KEYS_MAX; presses += 1) {
+      if (!Number.isFinite(now)) break;
+      const gap = target - now;
+      if (Math.abs(gap) <= tolerance) break;
+      // Passed the value (a slider whose step is unknown): stop at whichever side is closer.
+      if (Math.sign(gap) !== Math.sign(previousGap) && Number.isFinite(previousGap)) {
+        if (Math.abs(previousGap) < Math.abs(gap))
+          await this.press(gap > 0 ? 'ArrowRight' : 'ArrowLeft', []);
+        break;
+      }
+      previousGap = gap;
+      await this.press(gap > 0 ? 'ArrowRight' : 'ArrowLeft', []);
+      const next = await read();
+      if (next === now) break; // the keys do not move it
+      now = next;
+    }
+    now = await read();
+    const settled = await this.settle(began, navigations, moves);
+    const close = Number.isFinite(now) && Math.abs(now - target) <= Math.max(tolerance, span / 100);
+    return close
+      ? settled
+      : {
+          ok: false,
+          error: `slider-not-set: it reads ${String(now)} after the keys, not ${String(target)}`,
+        };
   }
 
   private async press(key: PressKey, modifiers: readonly Modifier[]): Promise<ActOutcome> {
@@ -1011,11 +1377,39 @@ export class ManagedTab implements Target {
   private async capture(options: ScreenshotOptions): Promise<Shot> {
     const format = options.format ?? 'png';
     const marks = options.marks?.filter((element) => !element.offscreen) ?? [];
-    if (marks.length) {
+    if (options.grid) {
+      this.marking += 1;
+      try {
+        await this.evaluate(drawGridScript(options.grid));
+        const metrics = await this.send('Page.getLayoutMetrics');
+        const view = metrics['cssVisualViewport'] as { pageX: number; pageY: number } | undefined;
+        const grid = options.grid;
+        const shot = await this.send('Page.captureScreenshot', {
+          format: 'jpeg',
+          quality: options.quality ?? 80,
+          clip: {
+            x: (view?.pageX ?? 0) + grid.x,
+            y: (view?.pageY ?? 0) + grid.y,
+            width: grid.w,
+            height: grid.h,
+            scale: (options.width ?? 768) / Math.max(grid.w, grid.h) / this.panelScale,
+          },
+        });
+        return { data: String(shot['data']), mimeType: 'image/jpeg' };
+      } finally {
+        await this.evaluate(REMOVE_MARKS_SCRIPT).catch(() => undefined);
+        this.marking -= 1;
+        this.marksUntil = Date.now() + MARKS_GRACE_MS;
+      }
+    }
+    const marked = marks.length > 0 || options.pointer !== undefined;
+    if (marked) {
       // The live view holds its frames back while the marks are on the page: they are for the decision, not the person.
       this.marking += 1;
       await this.evaluate(
-        drawMarksScript(marks.map((element) => ({ node: element.node, ref: element.ref }))),
+        options.pointer
+          ? drawPointerScript(options.pointer)
+          : drawMarksScript(marks.map((element) => ({ node: element.node, ref: element.ref }))),
       );
     }
     try {
@@ -1083,7 +1477,7 @@ export class ManagedTab implements Target {
         mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
       };
     } finally {
-      if (marks.length) {
+      if (marked) {
         await this.evaluate(REMOVE_MARKS_SCRIPT).catch(() => undefined);
         this.marking -= 1;
         this.marksUntil = Date.now() + MARKS_GRACE_MS;

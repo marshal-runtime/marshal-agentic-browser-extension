@@ -8,6 +8,13 @@
  *   c. MARKER_SCRIPT is not lifted: the step engine takes a full snapshot every step.
  *   d. A control inside a form carries the absolute `formAction` its form sends to, for the form guard
  *      (engine/guards.ts `formNeedsOwner`).
+ *   e. Elements with no role the page still answers to (a div with a click listener, a draggable card, a row with a
+ *      right-click menu, a canvas) are listed too, role "generic", with `gestures`: what they listen for. The signals are
+ *      typed: the listener types the tab read with CDP DOMDebugger.getEventListeners just before (`window.__mjevHints`,
+ *      chrome/tab.ts), the element's own on* handlers, `draggable="true"`, and a pointer or grab cursor that starts on the
+ *      element (not inherited). A wrapper that only clicks and holds a real control is left out (the control is listed),
+ *      and at most ROLELESS_MAX of them are listed, so a page of clickable divs cannot flood the list.
+ *   f. A range input or role=slider is a "slider" with its numeric `range` (min, max, step, now).
  *
  * The original header follows.
  *
@@ -80,7 +87,7 @@ const name = (e, seen = new Set()) => {
     e.getAttribute('title') || e.getAttribute('placeholder') || '';
 };
 const roles = ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemradio',
-  'option', 'gridcell', 'combobox', 'textbox', 'searchbox', 'spinbutton'];
+  'option', 'gridcell', 'combobox', 'textbox', 'searchbox', 'spinbutton', 'slider'];
 const selector = 'a[href],button,input,textarea,select,summary,[contenteditable="true"],' +
   roles.map(role => '[role="' + role + '"]').join(',');
 const role = e => {
@@ -95,10 +102,24 @@ const role = e => {
     if (['button', 'submit', 'reset', 'image'].includes(e.type)) return 'button';
     if (e.type === 'search') return 'searchbox';
     if (e.type === 'number') return 'spinbutton';
+    if (e.type === 'range') return 'slider';
     // A password field is listed (flagged secret, value hidden) so the engine can see it and never offer it.
     if (['text', 'email', 'url', 'tel', 'password'].includes(e.type)) return 'textbox';
   }
   return null;
+};
+// An element scrolled out of a scrolling or clipping box (a list's lower rows) is hidden though its box lies in the
+// viewport: it counts as offscreen, so it is neither marked on the screenshot nor offered as visible.
+const clippedOut = (e, r) => {
+  let a = e.parentElement;
+  for (let depth = 0; a && depth < 12; depth++, a = a.parentElement) {
+    if (a === document.body || a === document.documentElement) break;
+    const st = getComputedStyle(a);
+    if (st.overflowX === 'visible' && st.overflowY === 'visible') continue;
+    const ar = a.getBoundingClientRect();
+    if (r.bottom <= ar.top || r.top >= ar.bottom || r.right <= ar.left || r.left >= ar.right) return true;
+  }
+  return false;
 };
 const regionOf = (x, y) => {
   const col = x < innerWidth / 3 ? 0 : x < (2 * innerWidth) / 3 ? 1 : 2;
@@ -159,12 +180,64 @@ for (const { root, offsetX, offsetY, pathPrefix } of roots) {
     if (!safe(e) || !visible(e) || e.matches(':disabled') || e.closest('[aria-disabled="true"]')) continue;
     const r = e.getBoundingClientRect(), x = offsetX + r.x + r.width / 2, y = offsetY + r.y + r.height / 2, rname = role(e);
     if (!rname || r.width <= 0 || r.height <= 0) continue;
-    const inViewport = x >= 0 && y >= 0 && x < innerWidth && y < innerHeight;
+    const inViewport = x >= 0 && y >= 0 && x < innerWidth && y < innerHeight && !clippedOut(e, r);
     // No global visitation cap: the walk always covers the whole composed
     // tree, so onscreen elements after a long scroll are never starved by
     // offscreen elements earlier in DOM order. Bucketed here in walk order;
     // the 250/60 caps are applied per bucket below, after the full walk.
     (inViewport ? onscreenEls : offscreenEls).push({ e, rname, r, offsetX, offsetY, pathPrefix, x, y });
+  }
+}
+// e. Elements without a role that the page answers to (see the header).
+const hintMap = window.__mjevHints instanceof Map ? window.__mjevHints : null;
+try { delete window.__mjevHints; } catch (err) { window.__mjevHints = undefined; }
+const ownHints = e => {
+  const out = new Set((hintMap && hintMap.get(e)) || []);
+  if (e.onclick) out.add('click');
+  if (e.ondblclick) out.add('dblclick');
+  if (e.oncontextmenu) out.add('contextmenu');
+  if (e.onmouseenter || e.onmouseover || e.onpointerenter || e.onpointerover) out.add('hover');
+  if (e.onmousedown || e.onpointerdown || e.ontouchstart || e.ondragstart || e.getAttribute('draggable') === 'true') out.add('drag');
+  return out;
+};
+const cursorOf = e => { try { return e && e.nodeType === 1 ? getComputedStyle(e).cursor : ''; } catch (err) { return ''; } };
+const MEDIA = ['CANVAS', 'IMG', 'SVG', 'VIDEO'];
+const SKIP_TAGS = ['HTML', 'HEAD', 'BODY', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'META', 'LINK', 'TITLE', 'BR', 'OPTION', 'OPTGROUP'];
+const ROLELESS_MAX = 80, SCAN_MAX = 6000;
+const rolelessLabel = e => String(e.getAttribute('aria-label') || e.innerText || e.getAttribute('title') ||
+  e.getAttribute('alt') || '').replace(/\\s+/g, ' ').trim().slice(0, 100);
+const standardHints = new Map();
+let roleless = 0, scanned = 0;
+for (const { root, offsetX, offsetY, pathPrefix } of roots) {
+  if (roleless >= ROLELESS_MAX || scanned >= SCAN_MAX) break;
+  for (const e of root.querySelectorAll('*')) {
+    if (roleless >= ROLELESS_MAX || ++scanned > SCAN_MAX) break;
+    if (SKIP_TAGS.includes(e.tagName.toUpperCase())) continue;
+    const hints = ownHints(e);
+    if (e.matches(selector)) {
+      // A real control keeps its role; what else it listens for rides along (a row link that opens a menu on right-click).
+      hints.delete('click');
+      if (hints.size) standardHints.set(e, [...hints]);
+      continue;
+    }
+    if (!hints.size) {
+      const cursor = cursorOf(e);
+      if ((cursor === 'pointer' || cursor === 'grab') && cursorOf(e.parentElement) !== cursor)
+        hints.add(cursor === 'grab' ? 'drag' : 'click');
+    }
+    if (!hints.size || !visible(e)) continue;
+    const media = MEDIA.includes(e.tagName.toUpperCase());
+    // A wrapper that only clicks and holds a real control: the control is the thing to use.
+    if (hints.size === 1 && hints.has('click') && !media && e.querySelector(selector)) continue;
+    const r = e.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    if (!media && r.width * r.height > 0.6 * innerWidth * innerHeight) continue;
+    const x = offsetX + r.x + r.width / 2, y = offsetY + r.y + r.height / 2;
+    const inViewport = x >= 0 && y >= 0 && x < innerWidth && y < innerHeight && !clippedOut(e, r);
+    const rname = media ? e.tagName.toLowerCase() : 'generic';
+    (inViewport ? onscreenEls : offscreenEls).push({ e, rname, r, offsetX, offsetY, pathPrefix, x, y,
+      label: rolelessLabel(e) || rname, gestures: [...hints] });
+    roleless++;
   }
 }
 const omittedActions = Math.max(0, onscreenEls.length - 250);
@@ -177,6 +250,12 @@ const fingerprints = onscreenKept.map(({ e, rname }) => __mjevFingerprint(e, rna
   .concat(offscreenKept.map(({ e, rname }) => __mjevFingerprint(e, rname, true)));
 function buildActionRows(item, offscreen, bucket) {
   const { e, rname, r, offsetX, offsetY, pathPrefix, x, y } = item;
+  const gestures = item.gestures || standardHints.get(e);
+  const num = (v, d) => { const n = parseFloat(v); return Number.isFinite(n) ? n : d; };
+  const range = rname !== 'slider' ? undefined : e.tagName === 'INPUT'
+    ? { min: num(e.min, 0), max: num(e.max, 100), step: e.step === 'any' ? 0 : num(e.step, 1), now: num(e.value, 0) }
+    : { min: num(e.getAttribute('aria-valuemin'), 0), max: num(e.getAttribute('aria-valuemax'), 100), step: 0,
+        now: num(e.getAttribute('aria-valuenow'), 0) };
   const localId = __mjevStamp(e);
   const nodeId = pathPrefix + localId;
   if (e === focusedEl) focusedNodeId = nodeId;
@@ -184,7 +263,8 @@ function buildActionRows(item, offscreen, bucket) {
   const near = nearText(e);
   const secret = isSecret(e);
   const formAction = formActionOf(e);
-  const base = { node: nodeId, role: rname, label: name(e) || rname, box, ...(near ? { near } : {}),
+  const base = { node: nodeId, role: rname, label: item.label || name(e) || rname, box, ...(near ? { near } : {}),
+    ...(gestures && gestures.length ? { gestures } : {}), ...(range ? { range } : {}),
     ...(pathPrefix ? { source: 'dom' } : {}), tag: e.tagName.toLowerCase(), type: String(e.type || '').toLowerCase(),
     ...(e.tagName === 'A' && e.href ? { href: String(e.href).slice(0, 500) } : {}), ...(secret ? { secret: true } : {}),
     ...(formAction ? { formAction } : {}) };

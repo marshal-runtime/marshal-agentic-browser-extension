@@ -50,6 +50,20 @@ export function sayOffer(offer: Offer): string {
       return `Sending ${name}`;
     case 'pointer':
       return 'Using the mouse';
+    case 'double_click':
+      return `Double-clicking ${name}`;
+    case 'right_click':
+      return `Right-clicking ${name}`;
+    case 'hover':
+      return `Pointing at ${name}`;
+    case 'drag':
+      return `Dragging ${name}`;
+    case 'set':
+      return offer.value === undefined
+        ? `Setting ${name}`
+        : `Setting ${name} to ${String(offer.value)}`;
+    case 'click_at':
+      return `Clicking inside ${name}`;
     default:
       return 'Working on the page';
   }

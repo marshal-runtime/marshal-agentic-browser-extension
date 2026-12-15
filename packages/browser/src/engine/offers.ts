@@ -2,6 +2,16 @@
  * The actions the step engine offers the decision model, built in code from the snapshot. The model's only answer is
  * one of these strings, so it can choose an operation and a target but never invent either. Shape follows
  * browser-do.ts (`click e12`, `type e3 email`, `submit e3`), plus `select`, `back`, `wait` and `need_value`.
+ *
+ * Mouse gestures (a backend with `gestures`, the managed Chrome) are offered per element only where the page gives a
+ * typed reason: the element's `gestures` (what it listens for, page/snapshot-script.ts e) or its slider `range`.
+ *   double_click eN  it listens for dblclick          right_click eN  it listens for contextmenu
+ *   hover eN         it listens for mouseenter/over   drag eN         it listens for pointer/mouse down or dragstart
+ *   set eN           a range input or role=slider     click_at eN     a canvas, picture or drawing that listens for clicks
+ * Offering every gesture on every element would multiply the options the decision's confidence spreads over (30-40
+ * offers already); this way a page with no such listener gets exactly the offers it got before. Where a drag goes and
+ * where inside a drawing to click are not offers: they are found by looking once the gesture is chosen
+ * (engine/point.ts), and a slider's value rides as a conditional question in the same request (engine/gestures.ts).
  */
 import { isSecret } from './guards.js';
 import type { Snapshot, SnapshotElement, TargetAction } from '../target.js';
@@ -9,7 +19,12 @@ import type { Snapshot, SnapshotElement, TargetAction } from '../target.js';
 export const MAX_OFFERS = 200;
 const MAX_TYPE_OFFERS = 40;
 const MAX_OPTIONS_PER_SELECT = 12;
-const MAX_OFFSCREEN = 40;
+/**
+ * Offscreen elements offered at most: the page reader's own cap (60, snapshot-script.ts), so a row scrolled out of a
+ * list (bench scroll-inner: "Nordic cabinet" was the 43rd offscreen row at 40) can still be clicked; the click scrolls
+ * it into view.
+ */
+const MAX_OFFSCREEN = 60;
 
 export type OfferKind =
   | 'click'
@@ -24,7 +39,13 @@ export type OfferKind =
   | 'blocked'
   | 'ask_owner'
   | 'need_value'
-  | 'pointer';
+  | 'pointer'
+  | 'double_click'
+  | 'right_click'
+  | 'hover'
+  | 'drag'
+  | 'set'
+  | 'click_at';
 
 export interface Offer {
   readonly action: string;
@@ -35,6 +56,8 @@ export interface Offer {
   readonly valueName?: string;
   /** For `select`: the option value. */
   readonly optionValue?: string;
+  /** For `set`: the slider value, read from the decision's `value_<ref>` answer (engine/gestures.ts). */
+  readonly value?: number;
 }
 
 export interface OfferContext {
@@ -43,6 +66,69 @@ export interface OfferContext {
   readonly canGoBack: boolean;
   /** The mouse model (src/hands) can act on this page: offer `pointer` for what no listed element covers. */
   readonly pointer?: boolean;
+  /** The backend does mouse gestures by code (Target.gestures): offer them where the page gives a reason. */
+  readonly gestures?: boolean;
+}
+
+/** Elements a click lands somewhere inside (a drawing, a picture): `click_at` finds the spot by looking. */
+const SPOT_TAGS: ReadonlySet<string> = new Set(['canvas', 'img', 'svg', 'video']);
+const SPOT_MIN_SIDE = 60;
+const GESTURE_WORDS: Readonly<Record<string, string>> = {
+  click: 'click',
+  dblclick: 'double-click',
+  contextmenu: 'right-click',
+  hover: 'hover',
+  drag: 'drag',
+};
+
+/** What the page listens for on the element, and a slider's numbers, in words ('' when nothing). */
+export function listensFor(element: SnapshotElement): string {
+  const words = (element.gestures ?? []).map((gesture) => GESTURE_WORDS[gesture] ?? gesture);
+  const parts = words.length ? [`listens for ${words.join(', ')}`] : [];
+  if (element.range)
+    parts.push(
+      `slider now ${String(element.range.now)}, from ${String(element.range.min)} to ${String(element.range.max)}`,
+    );
+  return parts.join('; ');
+}
+
+/** The gesture offers an element gets (see the header): none without a typed reason from the page. */
+function gestureOffers(element: SnapshotElement, described: string): Offer[] {
+  const gestures = new Set(element.gestures ?? []);
+  const out: Offer[] = [];
+  const offer = (kind: OfferKind, verb: string, description: string): void => {
+    out.push({ action: `${verb} ${element.ref}`, kind, element, description });
+  };
+  if (gestures.has('dblclick')) offer('double_click', 'double_click', `double-click ${described}`);
+  if (gestures.has('contextmenu'))
+    offer('right_click', 'right_click', `right-click ${described} (opens its own menu)`);
+  if (gestures.has('hover'))
+    offer(
+      'hover',
+      'hover',
+      `move the mouse over ${described} without clicking (shows what opens on hover)`,
+    );
+  if (gestures.has('drag'))
+    offer(
+      'drag',
+      'drag',
+      `drag ${described} with the mouse button held (to another place, or a knob along its track); where to drop it is chosen next by looking`,
+    );
+  if (element.range) offer('set', 'set', `set the slider ${described} to a value`);
+  const box = element.box;
+  if (
+    gestures.has('click') &&
+    SPOT_TAGS.has(element.tag) &&
+    box &&
+    box[2] >= SPOT_MIN_SIDE &&
+    box[3] >= SPOT_MIN_SIDE
+  )
+    offer(
+      'click_at',
+      'click_at',
+      `click one spot inside ${described} (a shape or place in it); the spot is found next by looking`,
+    );
+  return out;
 }
 
 /** Values shorter than this are not masked: a one- or two-letter value would turn every word of a page into a token. */
@@ -105,6 +191,8 @@ export function describeElement(
   if (element.href) bits.push(`to ${shortUrl(element.href)}`);
   if (element.checked !== undefined)
     bits.push(element.checked === 'true' ? 'checked' : 'unchecked');
+  const listens = listensFor(element);
+  if (listens) bits.push(listens);
   if (element.near) bits.push(`near "${clip(element.near, 40)}"`);
   bits.push(element.offscreen ? 'offscreen' : (element.where ?? ''));
   // A label, link address or nearby text can echo a value too ("Results for shoes").
@@ -170,6 +258,7 @@ export function buildOffers(snapshot: Snapshot, context: OfferContext): Offer[] 
       element,
       description: `click ${described}`,
     });
+    if (context.gestures) list.push(...gestureOffers(element, described));
   }
   if (snapshot.canScrollDown)
     list.push({
@@ -186,7 +275,7 @@ export function buildOffers(snapshot: Snapshot, context: OfferContext): Offer[] 
       action: 'pointer',
       kind: 'pointer',
       description:
-        'use the mouse directly for what no listed element can do: drag (a card, a slider), hover to open a menu, right-click, double-click, or click something that has no element in the list (a drawing, a canvas, an unlabelled control)',
+        'a slow vision mouse model (3-15 s), only for a mouse gesture no other offered action can do: a drag, hover, right-click or double-click on something that has no such offer, or a click on something with no element in the list and no click_at',
     });
   list.push(
     {
@@ -242,6 +331,15 @@ export function actionOf(
       return { kind: 'back' };
     case 'wait':
       return { kind: 'wait', ms: 1000 };
+    case 'double_click':
+    case 'right_click':
+    case 'hover':
+      return offer.element ? { kind: offer.kind, ref: offer.element.ref } : null;
+    case 'set':
+      return offer.element && offer.value !== undefined && Number.isFinite(offer.value)
+        ? { kind: 'set_value', ref: offer.element.ref, value: offer.value }
+        : null;
+    // drag and click_at need a point found by looking first (engine/point.ts): task.ts builds those actions.
     default:
       return null;
   }

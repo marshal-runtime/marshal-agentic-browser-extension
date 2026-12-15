@@ -142,7 +142,14 @@ export class UserTab implements Target {
       }
       case 'hover':
       case 'upload':
-        // The bridge has no hover verb, and the Chrome extension takes no uploads (its README).
+      case 'double_click':
+      case 'right_click':
+      case 'click_at':
+      case 'drag':
+      case 'drag_move':
+      case 'set_value':
+        // The bridge has no hover or mouse-gesture verb (a later change, through chrome.debugger), and the Chrome
+        // extension takes no uploads (its README).
         return unsupportedOn('user', action.kind);
       case 'wait':
         await this.sleep(Math.min(Math.max(action.ms, 0), MAX_WAIT_MS));
