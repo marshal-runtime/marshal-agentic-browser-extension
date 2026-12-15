@@ -1593,8 +1593,9 @@ export function pageChange(
   snapshot: Snapshot,
 ): string | null {
   if (previous.url !== snapshot.url) return null;
-  const before = clip(previous.text, PROMPT_TEXT);
-  const after = clip(snapshot.text, PROMPT_TEXT);
+  // The part of the text the decision reads, with its lines kept: clip() folds newlines, which made every page one line.
+  const before = previous.text.slice(0, PROMPT_TEXT);
+  const after = snapshot.text.slice(0, PROMPT_TEXT);
   if (after.length < DIFF_MIN_TEXT || before === after) return null;
   const lines = (text: string): string[] =>
     text

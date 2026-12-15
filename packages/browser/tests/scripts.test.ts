@@ -375,7 +375,8 @@ describe('site scripts: a replay that ends done', () => {
       { text: true, data: flat },
     );
     expect(result.script).toMatchObject({ use: 'replayed', steps: 2 });
-    expect(result.text).toContain('Order placed');
+    // The page's full text, read as a decided run reads it (FakeTarget.fullText).
+    expect(result.text).toBe('full page text with the price 42 EUR');
     expect(result.data).toEqual({ status: 'Order placed' });
     expect(decider.inner.extracted).toHaveLength(0);
     // The decision beside the pick (dropped), then the ordinary one that confirms the replay and points at the value.
@@ -398,7 +399,8 @@ describe('site scripts: a replay that ends done', () => {
       { items: ['Order placed'] },
     );
     expect(result.script).toMatchObject({ use: 'replayed' });
-    expect(result.text).toContain('Order placed');
+    // The page's full text, read as a decided run reads it (FakeTarget.fullText).
+    expect(result.text).toBe('full page text with the price 42 EUR');
     expect(result.data).toEqual({ items: ['Order placed'] });
     expect(decider.inner.extracted).toHaveLength(1);
     expect(decider.inner.judged).toHaveLength(1);
