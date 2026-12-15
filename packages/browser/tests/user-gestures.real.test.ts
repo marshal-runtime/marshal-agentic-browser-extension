@@ -112,18 +112,22 @@ async function rig(folder: string): Promise<Rig> {
   });
   await localBridge.start();
   const bridge = createLocalBridgeClient(localBridge, path.join(scratch, 'shots'));
-  // On the Linux dev machine 2 of 8 launches never said hello (once with the carried build, once with the gesture
-  // build alike); a fresh Chrome then connects. Two launches, then the test fails.
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
+  // A cold start on the Linux dev machine is sometimes too slow: the extension's worker came up after the address was
+  // stored and never said hello, or the popup did not store it in time (9 of about 35 launches on one day). A fresh Chrome then connects.
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
     // The bench's width: at headless Chrome's default (780 px) the board's third column wraps below the fold.
     const chrome = await launchThrowawayChrome(CHROME as string, folder, {
       windowSize: '1280,900',
     });
-    await chrome.setBridgeAddress(String(localBridge.status().url));
-    if (await localBridge.waitForBrowser(20_000)) return { chrome, localBridge, bridge, scratch };
-    console.warn(
-      `[user-gestures.real] launch ${String(attempt)}: Chrome never connected to the bridge`,
-    );
+    try {
+      await chrome.setBridgeAddress(String(localBridge.status().url));
+      if (await localBridge.waitForBrowser(20_000)) return { chrome, localBridge, bridge, scratch };
+      console.warn(
+        `[user-gestures.real] launch ${String(attempt)}: Chrome never connected to the bridge`,
+      );
+    } catch (error) {
+      console.warn(`[user-gestures.real] launch ${String(attempt)}: ${String(error)}`);
+    }
     await chrome.close();
   }
   await localBridge.stop();
@@ -192,7 +196,7 @@ describe.skipIf(!hasChrome || !GESTURE_BUILD)(
     beforeAll(async () => {
       fixtures = await fixtureServer();
       rigged = await rig(GESTURE_BUILD as string);
-    }, 90_000);
+    }, 150_000);
 
     afterAll(async () => {
       await unrig(rigged);
@@ -384,7 +388,7 @@ describe.skipIf(!hasChrome || !existsSync(path.join(CARRIED, 'manifest.json')))(
     beforeAll(async () => {
       fixtures = await fixtureServer();
       rigged = await rig(CARRIED);
-    }, 90_000);
+    }, 150_000);
 
     afterAll(async () => {
       await unrig(rigged);

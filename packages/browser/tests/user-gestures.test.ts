@@ -18,7 +18,9 @@ import {
 } from '../src/user/bridge.js';
 import { crop, decodePng, drawGrid, encodePng, resize, type Rgba } from '../src/user/image.js';
 import { createLocalBridgeClient, type LocalBridge } from '../src/user/local-bridge.js';
+import { runTask } from '../src/engine/task.js';
 import { UserTab } from '../src/user/tab.js';
+import { FakeDecider, saveShot } from './helpers.js';
 
 const URL = 'https://shop.example.com/board';
 const hello = (capabilities?: readonly string[]): BridgeStatus => ({
@@ -442,5 +444,41 @@ describe('the carried bridge sends a gesture verb only to an extension that list
       { method: 'hover', params: { tabId: 7, ref: 'e4' } },
       { method: 'setValue', params: { tabId: 7, ref: 'e4', value: 3 }, timeoutMs: 60_000 },
     ]);
+  });
+});
+
+describe('the task engine offers gestures on the user backend only when the extension has them', () => {
+  const menu = (): BridgeSnapshot =>
+    snap([item('e4', { name: 'Products', gestures: ['hover'] })], { gestures: true });
+
+  it('a hover listener gets "hover e1", and the decision runs through browserbridge.hover', async () => {
+    const bridge = new FakeBridge(ALL, { 'browserbridge.snapshot': menu });
+    const tab = await open(bridge);
+    const decider = new FakeDecider([{ choice: 'hover e1' }, { choice: 'done', goalMet: 0.95 }]);
+    const result = await runTask(
+      { target: tab, decider, saveShot, sleep: () => Promise.resolve() },
+      { goal: 'open the Products menu', vision: false },
+    );
+    const question = decider.judged[0]?.questions['next_action'] as {
+      criteria: Record<string, string>;
+    };
+    expect(Object.keys(question.criteria)).toContain('hover e1');
+    expect(bridge.named('browserbridge.hover')).toEqual([{ tabId: 7, ref: 'e4' }]);
+    expect(result.status).toBe('done');
+  });
+
+  it('an older extension: the same page gets no gesture offer', async () => {
+    const bridge = new FakeBridge(undefined, { 'browserbridge.snapshot': menu });
+    const tab = await open(bridge);
+    const decider = new FakeDecider([{ choice: 'done', goalMet: 0.95 }]);
+    await runTask(
+      { target: tab, decider, saveShot, sleep: () => Promise.resolve() },
+      { goal: 'open the Products menu', vision: false },
+    );
+    const question = decider.judged[0]?.questions['next_action'] as {
+      criteria: Record<string, string>;
+    };
+    expect(Object.keys(question.criteria)).not.toContain('hover e1');
+    expect(bridge.gestureCalls()).toEqual([]);
   });
 });
