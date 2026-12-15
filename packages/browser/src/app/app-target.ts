@@ -92,6 +92,12 @@ interface HelperElement {
   readonly secure?: boolean;
   readonly ownerSignal?: string;
   readonly where?: string;
+  /** Accessibility action names the element offers. */
+  readonly actions?: readonly string[];
+  /** A slider or stepper: numeric bounds and value. */
+  readonly min?: number;
+  readonly max?: number;
+  readonly now?: number;
 }
 
 interface Entry {
@@ -127,6 +133,13 @@ const OCR_MIN_CONFIDENCE = 0.3;
 
 export class AppTarget implements Target {
   readonly backend = 'app';
+  /**
+   * Gestures by Accessibility action, never by pointer: an element with AXShowMenu is offered right_click (its own menu
+   * opens), a slider or stepper with numeric bounds is offered set (AXValue, or AXIncrement/AXDecrement steps). The
+   * other gestures (double-click, drag, a click at a point, hover) have no Accessibility action: act() answers
+   * needsRealInput, which the engine turns into a stop that asks the owner.
+   */
+  readonly gestures = true;
   readonly description: string;
   private readonly entries = new Map<string, Entry>();
   private closed = false;
@@ -295,6 +308,34 @@ export class AppTarget implements Target {
         return outcomeOf(
           await this.helper({ op: 'scroll', direction: action.direction, allowRealInput }),
         );
+      case 'right_click':
+      case 'set_value': {
+        const entry = this.entries.get(action.ref);
+        if (!entry) return { ok: false, error: `unknown ref ${action.ref}: take a new snapshot` };
+        if (entry.ocr || entry.element.secret === true)
+          return {
+            ok: false,
+            needsRealInput: true,
+            error: 'only a real pointer reaches this element',
+          };
+        return outcomeOf(
+          await this.helper(
+            action.kind === 'right_click'
+              ? { op: 'perform', nodeId: entry.element.node, action: 'AXShowMenu' }
+              : { op: 'setNumber', nodeId: entry.element.node, value: action.value },
+          ),
+        );
+      }
+      case 'double_click':
+      case 'click_at':
+      case 'drag':
+      case 'drag_move':
+        // No Accessibility action does these: only the real pointer could, and the engine asks the owner first.
+        return {
+          ok: false,
+          needsRealInput: true,
+          error: `${action.kind} needs the real pointer: no Accessibility action does it`,
+        };
       case 'wait':
         await (this.options.sleep ?? defaultSleep)(Math.min(Math.max(action.ms, 0), 10_000));
         return { ok: true };
@@ -373,6 +414,12 @@ function toElement(
     box: [item.x - origin.x, item.y - origin.y, item.w, item.h],
     node: item.id,
     ...(item.ownerSignal ? { ownerSignal: item.ownerSignal } : {}),
+    ...(!secure && item.actions?.includes('AXShowMenu')
+      ? { gestures: ['contextmenu' as const] }
+      : {}),
+    ...(typeof item.min === 'number' && typeof item.max === 'number' && typeof item.now === 'number'
+      ? { range: { min: item.min, max: item.max, step: 0, now: item.now } }
+      : {}),
   };
 }
 

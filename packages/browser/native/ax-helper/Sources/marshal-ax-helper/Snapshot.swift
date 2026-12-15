@@ -44,6 +44,8 @@ struct SnapshotElement {
   /// Enter there presses its default button). A cancel button carries none: cancelling is never the risky act.
   /// AX has no standard "destructive" attribute, so no signal claims one.
   var ownerSignal: String? = nil
+  /// A slider or stepper (AXSlider, AXIncrementor) with numeric bounds: min, max and the value now.
+  var range: (min: Double, max: Double, now: Double)? = nil
 }
 
 /// The typed context the walk carries: whether it is inside a sheet or dialog, and that container's default button.
@@ -297,10 +299,19 @@ enum Snapshot {
       }
     }
 
+    var range: (min: Double, max: Double, now: Double)? = nil
+    if role == "AXSlider" || role == "AXIncrementor",
+      let low = AXAttr.double(element, kAXMinValueAttribute as String),
+      let high = AXAttr.double(element, kAXMaxValueAttribute as String),
+      let now = AXAttr.double(element, kAXValueAttribute as String), high > low
+    {
+      range = (low, high, now)
+    }
+
     return SnapshotElement(
       id: id, role: role, label: label, value: value, enabled: enabled, editable: editable,
       checked: checked, expanded: expanded, selected: selected, frame: frame, offscreen: offscreen,
-      actions: actions, subrole: subrole, secure: secure, ownerSignal: ownerSignal
+      actions: actions, subrole: subrole, secure: secure, ownerSignal: ownerSignal, range: range
     )
   }
 

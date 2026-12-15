@@ -175,6 +175,11 @@ func handleSnapshot(_ request: [String: Any]) -> [String: Any] {
       obj.removeValue(forKey: "value")
     }
     if let signal = e.ownerSignal { obj["ownerSignal"] = signal }
+    if let range = e.range {
+      obj["min"] = range.min
+      obj["max"] = range.max
+      obj["now"] = range.now
+    }
     return obj
   }
 
@@ -243,7 +248,10 @@ func outcomeResponse(_ id: Any?, _ outcome: Actions.Outcome, failure: String) ->
 
 /// Ops that act on the target app. In background mode an action must never bring the target forward; if the target
 /// came to the front anyway, the response says so (targetCameForward) so the caller treats it as a bug.
-let actingOps: Set<String> = ["press", "setValue", "confirm", "clickAt", "keys"]
+let actingOps: Set<String> = ["press", "setValue", "confirm", "clickAt", "keys", "perform", "setNumber"]
+
+/// Accessibility actions the `perform` op may run: each acts on the element itself, moves no pointer and posts no key.
+let performable: Set<String> = ["AXShowMenu", "AXIncrement", "AXDecrement", "AXPress", "AXConfirm", "AXPick"]
 
 func handleRequest(_ request: [String: Any]) -> [String: Any] {
   let op = request["op"] as? String ?? ""
@@ -311,6 +319,50 @@ func dispatch(_ request: [String: Any]) -> [String: Any] {
       return outcomeResponse(
         id, Actions.setValue(element, text: text, policy: policy, pid: pid_t(pid)), failure: "setValue failed")
     }
+  case "perform":
+    // One Accessibility action by name (AXShowMenu opens the element's own menu: the right-click gesture without a
+    // pointer). Never falls back to real input: an element without the action answers needsRealInput.
+    guard let nodeId = request["nodeId"] as? String else { return errorResponse(id, "missing \"nodeId\"") }
+    guard let action = request["action"] as? String, performable.contains(action) else {
+      return errorResponse(id, "action must be one of \(performable.sorted().joined(separator: ", "))")
+    }
+    guard let element = cache.resolve(nodeId) else { return errorResponse(id, "unknown element \(nodeId)") }
+    guard AXAttr.actionNames(element).contains(action) else {
+      return outcomeResponse(
+        id, Actions.Outcome(ok: false, needsRealInput: true, detail: "the element has no \(action)"),
+        failure: "the element has no \(action)")
+    }
+    let result = AXUIElementPerformAction(element, action as CFString)
+    if result == .success || result == .cannotComplete { return okResponse(id) }
+    return errorResponse(id, "\(action) failed: \(axErrorName(result))")
+  case "setNumber":
+    // A slider or stepper set to a number: AXValue when it is settable, else AXIncrement/AXDecrement one step at a
+    // time until the value reaches or passes the target (at most 200 steps). No pointer, no keys.
+    guard let nodeId = request["nodeId"] as? String else { return errorResponse(id, "missing \"nodeId\"") }
+    guard let target = (request["value"] as? NSNumber)?.doubleValue else { return errorResponse(id, "missing \"value\"") }
+    guard let element = cache.resolve(nodeId) else { return errorResponse(id, "unknown element \(nodeId)") }
+    if AXAttr.isSettable(element, kAXValueAttribute as String),
+      AXAttr.set(element, kAXValueAttribute as String, NSNumber(value: target))
+    {
+      return okResponse(id, ["now": AXAttr.double(element, kAXValueAttribute as String) ?? target])
+    }
+    let actions = AXAttr.actionNames(element)
+    guard actions.contains("AXIncrement"), actions.contains("AXDecrement"),
+      var now = AXAttr.double(element, kAXValueAttribute as String)
+    else {
+      return outcomeResponse(
+        id, Actions.Outcome(ok: false, needsRealInput: true, detail: "the value is not settable and has no steps"),
+        failure: "the value is not settable and has no steps")
+    }
+    let up = target > now
+    for _ in 0..<200 {
+      if up ? now >= target : now <= target { break }
+      guard AXAttr.perform(element, action: up ? "AXIncrement" : "AXDecrement"),
+        let next = AXAttr.double(element, kAXValueAttribute as String), next != now
+      else { break }
+      now = next
+    }
+    return okResponse(id, ["now": now])
   case "clickAt":
     // A point with no Accessibility element behind it (an OCR-only target): only a real click can reach it.
     guard let pid else { return errorResponse(id, "missing \"pid\"") }
