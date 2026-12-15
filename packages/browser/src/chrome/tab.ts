@@ -55,6 +55,33 @@ import { CAPTURE_MAX_CSS, EDITING_KEYS } from '../target.js';
 
 const VIEWPORT = { width: 1280, height: 800 } as const;
 const NAVIGATION_TIMEOUT_MS = 20_000;
+/**
+ * Settling after an action, by events instead of fixed sleeps (they cost 850 ms per click). An action is settled when
+ * a navigation it started has loaded, no request it started (document, fetch, XHR, script) is still open, and the DOM
+ * has not changed for QUIET_MS. A page that keeps changing (an animation, a ticker) is taken as it is after
+ * DOM_QUIET_MAX_MS; requests the action started are waited for at most SETTLE_MAX_MS in all.
+ */
+const QUIET_MS = 50;
+const DOM_QUIET_MAX_MS = 300;
+const SETTLE_MAX_MS = 2_000;
+/** back/forward are known to navigate: how long one gets to start before the action counts as not navigating. */
+const EXPECTED_NAVIGATION_MS = 1_000;
+/** Request types whose answer can change the page an action acts on (not images, fonts, beacons or sockets). */
+const PAGE_REQUESTS: ReadonlySet<string> = new Set(['Document', 'XHR', 'Fetch', 'Script']);
+const INFLIGHT_LIMIT = 500;
+/** In the page: resolves once the DOM has been unchanged for the quiet window, or after the cap. */
+const DOM_QUIET_EXPRESSION = `new Promise((done) => {
+  const started = performance.now();
+  let last = started;
+  const observer = new MutationObserver(() => { last = performance.now(); });
+  observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  const check = () => {
+    const now = performance.now();
+    if (now - last >= ${String(QUIET_MS)} || now - started >= ${String(DOM_QUIET_MAX_MS)}) { observer.disconnect(); done(true); }
+    else setTimeout(check, Math.max(5, ${String(QUIET_MS)} - (now - last)));
+  };
+  setTimeout(check, ${String(QUIET_MS)});
+})`;
 /** A still for the live panel: PNG while it stays small, else a high-quality JPEG; never more than this (base64). */
 const STILL_PNG_MAX_CHARS = 1_600_000;
 const STILL_MAX_CHARS = 2_800_000;
@@ -147,6 +174,18 @@ export class ManagedTab implements Target {
   private dropped = 0;
   /** In-flight requests by id, to stamp their status or failure on the entry already recorded. */
   private readonly requests = new Map<string, { status?: number; failed?: string }>();
+  /**
+   * Bumped each time the main frame asks for, starts or commits a navigation to another document (a late one too: a
+   * click handler that fetches, then sets location). A snapshot remembers the value it was taken at (changedSince).
+   */
+  private navigations = 0;
+  /** Bumped by the above and by same-document URL changes (pushState, a hash): what settling waits out. */
+  private pageMoves = 0;
+  private loading = false;
+  private readonly loadWaiters = new Set<() => void>();
+  /** Open requests that can change the page, by id, with when they started. */
+  private readonly inflight = new Map<string, number>();
+  private readonly snapshotNavigations = new WeakMap<Snapshot, number>();
   private readonly offEvents: () => void;
 
   private constructor(
@@ -235,7 +274,37 @@ export class ManagedTab implements Target {
         });
         return;
       }
+      case 'Page.frameRequestedNavigation':
+      case 'Page.frameNavigated': {
+        const frame =
+          method === 'Page.frameNavigated'
+            ? (params['frame'] as { id?: string; parentId?: string } | undefined)
+            : { id: params['frameId'] as string };
+        if (frame?.id === this.frameId && !frame.parentId) this.moved(true);
+        return;
+      }
+      case 'Page.navigatedWithinDocument':
+        if (params['frameId'] === this.frameId) this.moved(false);
+        return;
+      case 'Page.frameStartedLoading':
+        if (params['frameId'] !== this.frameId) return;
+        this.loading = true;
+        this.moved(true);
+        return;
+      case 'Page.frameStoppedLoading':
+        if (params['frameId'] === this.frameId) this.stoppedLoading();
+        return;
+      case 'Page.loadEventFired':
+        this.stoppedLoading();
+        return;
       case 'Network.requestWillBeSent': {
+        if (typeof params['type'] === 'string' && PAGE_REQUESTS.has(params['type'])) {
+          this.inflight.set(String(params['requestId']), Date.now());
+          if (this.inflight.size > INFLIGHT_LIMIT) {
+            const oldest = this.inflight.keys().next().value;
+            if (oldest !== undefined) this.inflight.delete(oldest);
+          }
+        }
         if (!this.observing.has('network')) return;
         const request = params['request'] as { url?: string; method?: string } | undefined;
         const outcome: { status?: number; failed?: string } = {};
@@ -257,6 +326,7 @@ export class ManagedTab implements Target {
         return;
       }
       case 'Network.loadingFailed': {
+        this.inflight.delete(String(params['requestId']));
         const outcome = this.requests.get(String(params['requestId']));
         if (outcome)
           outcome.failed = typeof params['errorText'] === 'string' ? params['errorText'] : 'failed';
@@ -264,6 +334,7 @@ export class ManagedTab implements Target {
         return;
       }
       case 'Network.loadingFinished':
+        this.inflight.delete(String(params['requestId']));
         this.requests.delete(String(params['requestId']));
         return;
       default:
@@ -281,6 +352,96 @@ export class ManagedTab implements Target {
       const oldest = this.requests.keys().next().value;
       if (oldest !== undefined) this.requests.delete(oldest);
     }
+  }
+
+  private moved(document: boolean): void {
+    if (document) this.navigations += 1;
+    this.pageMoves += 1;
+  }
+
+  private stoppedLoading(): void {
+    this.loading = false;
+    for (const waiter of [...this.loadWaiters]) waiter();
+    this.loadWaiters.clear();
+  }
+
+  /** Read through a call: the flag changes from events while an action awaits, which narrowing cannot see. */
+  private isLoading(): boolean {
+    return this.loading;
+  }
+
+  private untilLoaded(timeoutMs: number): Promise<void> {
+    if (!this.loading) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.loadWaiters.delete(done);
+        resolve();
+      }, timeoutMs);
+      const done = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      this.loadWaiters.add(done);
+    });
+  }
+
+  /** A navigation to another document started in this tab after `snapshot` was taken: a decision made from it is stale. */
+  changedSince(snapshot: Snapshot): boolean {
+    const at = this.snapshotNavigations.get(snapshot);
+    return at !== undefined && at !== this.navigations;
+  }
+
+  /** The DOM unchanged for QUIET_MS (capped). A page that is going away answers with an error: that is not quiet. */
+  private async domQuiet(): Promise<void> {
+    try {
+      await this.send(
+        'Runtime.evaluate',
+        { expression: DOM_QUIET_EXPRESSION, returnByValue: true, awaitPromise: true },
+        DOM_QUIET_MAX_MS + 700,
+      );
+    } catch {
+      // a destroyed context (the page navigated) or no answer: the caller looks at the navigation state again
+    }
+  }
+
+  private openRequests(since: number): number {
+    let open = 0;
+    for (const started of this.inflight.values()) if (started >= since) open += 1;
+    return open;
+  }
+
+  /**
+   * After an action: waits for what it set off (a navigation to load, its requests to answer, the DOM to go quiet),
+   * by events, never a fixed sleep. `expectNavigation` (back, forward) gives a navigation time to start first.
+   */
+  private async settle(
+    began: number,
+    navigationsBefore: number,
+    movesBefore: number,
+    expectNavigation = false,
+  ): Promise<ActOutcome> {
+    if (expectNavigation && this.pageMoves === movesBefore) {
+      const deadline = Date.now() + EXPECTED_NAVIGATION_MS;
+      while (this.pageMoves === movesBefore && Date.now() < deadline) await sleep(10);
+    }
+    const deadline = began + SETTLE_MAX_MS;
+    let seen = this.pageMoves;
+    let navigated = this.navigations !== navigationsBefore;
+    for (let rounds = 0; rounds < 8; rounds += 1) {
+      if (this.loading) {
+        navigated = true;
+        await this.untilLoaded(NAVIGATION_TIMEOUT_MS);
+      }
+      seen = this.pageMoves;
+      await this.domQuiet();
+      if (this.navigations !== navigationsBefore) navigated = true;
+      // A navigation that started during the quiet window: wait for it, then for quiet again.
+      if (this.loading || this.pageMoves !== seen) continue;
+      if (this.openRequests(began) === 0 || Date.now() >= deadline) break;
+      while (this.openRequests(began) > 0 && Date.now() < deadline && !this.isLoading())
+        await sleep(10);
+    }
+    return { ok: true, navigated };
   }
 
   /** Runs `run`, but settles as soon as a dialog opens (a CDP call can block behind an open dialog). */
@@ -465,6 +626,8 @@ export class ManagedTab implements Target {
     const attached = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     const sessionId = String(attached['sessionId']);
     await cdp.send('Page.enable', {}, sessionId);
+    // Request events tell settling which requests an action started (nothing is intercepted or kept beyond ids).
+    await cdp.send('Network.enable', {}, sessionId);
     const tree = await cdp.send('Page.getFrameTree', {}, sessionId);
     const frameId = String((tree['frameTree'] as { frame: { id: string } }).frame.id);
     if (!process.headed) {
@@ -546,10 +709,17 @@ export class ManagedTab implements Target {
   }
 
   async snapshot(): Promise<Snapshot> {
+    // A navigation that started after the last action settled (a late one) is loaded before the page is read.
+    if (this.loading) {
+      await this.untilLoaded(NAVIGATION_TIMEOUT_MS);
+      await this.domQuiet();
+    }
+    const navigations = this.navigations;
     const raw = await this.evaluate(SNAPSHOT_SCRIPT);
     if (!isRawSnapshot(raw))
       throw new Error('BROWSER_SNAPSHOT_FAILED: the snapshot script returned no page');
     this.last = toSnapshot(raw);
+    this.snapshotNavigations.set(this.last, navigations);
     return this.last;
   }
 
@@ -574,7 +744,10 @@ export class ManagedTab implements Target {
     try {
       switch (action.kind) {
         case 'forward':
-          return await this.settleAfter(() => this.evaluate('history.forward(); return true;'));
+          return await this.settleAfter(
+            () => this.evaluate('history.forward(); return true;'),
+            true,
+          );
         case 'reload':
           return await this.reload();
         case 'press':
@@ -585,7 +758,7 @@ export class ManagedTab implements Target {
         case 'navigate':
           return await this.navigate(action.url);
         case 'back':
-          return await this.settleAfter(() => this.evaluate('history.back(); return true;'));
+          return await this.settleAfter(() => this.evaluate('history.back(); return true;'), true);
         case 'wait':
           await sleep(action.ms);
           return { ok: true };
@@ -598,8 +771,7 @@ export class ManagedTab implements Target {
             deltaX: 0,
             deltaY: dy,
           });
-          await sleep(250);
-          return { ok: true };
+          return await this.settleAfter(() => Promise.resolve());
         }
         default:
           break;
@@ -643,13 +815,9 @@ export class ManagedTab implements Target {
             | undefined;
           if (!point?.ok || point.x === undefined || point.y === undefined)
             return { ok: false, error: point?.error ?? 'element-gone' };
-          await this.send('Input.dispatchMouseEvent', {
-            type: 'mouseMoved',
-            x: point.x,
-            y: point.y,
-          });
-          await sleep(250);
-          return { ok: true };
+          return await this.settleAfter(() =>
+            this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y }),
+          );
         }
         case 'upload':
           return await this.upload(node, action.paths);
@@ -732,7 +900,7 @@ export class ManagedTab implements Target {
     );
     await this.send('Page.reload', {});
     await loaded.promise;
-    await sleep(300);
+    await this.domQuiet();
     return { ok: true, navigated: true };
   }
 
@@ -820,34 +988,20 @@ export class ManagedTab implements Target {
       return { ok: false, error: `navigation failed: ${answer['errorText']}` };
     }
     await loaded.promise;
-    await sleep(300);
+    await this.domQuiet();
     return { ok: true, navigated: true };
   }
 
-  /** Runs an action, then waits for a navigation it started (if any) to load. */
-  private async settleAfter(run: () => Promise<unknown>): Promise<ActOutcome> {
-    const started = this.cdp.waitForEvent(
-      (event) =>
-        event.sessionId === this.sessionId &&
-        event.method === 'Page.frameStartedLoading' &&
-        event.params['frameId'] === this.frameId,
-      600,
-    );
+  /** Runs an action, then waits for what it set off to settle (see settle). */
+  private async settleAfter(
+    run: () => Promise<unknown>,
+    expectNavigation = false,
+  ): Promise<ActOutcome> {
+    const began = Date.now();
+    const navigations = this.navigations;
+    const moves = this.pageMoves;
     await run();
-    const navigation = await started.promise;
-    if (navigation) {
-      const stopped = this.cdp.waitForEvent(
-        (event) =>
-          event.sessionId === this.sessionId &&
-          (event.method === 'Page.loadEventFired' ||
-            (event.method === 'Page.frameStoppedLoading' &&
-              event.params['frameId'] === this.frameId)),
-        NAVIGATION_TIMEOUT_MS,
-      );
-      await stopped.promise;
-    }
-    await sleep(navigation ? 400 : 250);
-    return { ok: true, navigated: navigation !== null };
+    return this.settle(began, navigations, moves, expectNavigation);
   }
 
   screenshot(options: ScreenshotOptions = {}): Promise<Shot> {

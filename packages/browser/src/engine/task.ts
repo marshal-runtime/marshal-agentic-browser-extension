@@ -266,6 +266,8 @@ const PROMPT_TEXT = 2500;
 const PROMPT_MAX = 9000;
 const RESULT_TEXT = 20_000;
 const MAX_ERRORS = 3;
+/** Decisions dropped in a row because the page navigated under them before the task stops (a page that keeps navigating). */
+const MAX_STALE_IN_ROW = 4;
 const STOP_CHOICES: ReadonlySet<string> = new Set(['done', 'blocked', 'need_value', 'ask_owner']);
 /** Picks that leave the page's state as it is: with a high goal_met they end the task rather than run. */
 const STILL_CHOICES: ReadonlySet<string> = new Set(['done', 'wait', 'scroll_down', 'scroll_up']);
@@ -449,7 +451,11 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     type Executed =
       | { readonly stop: TaskResult }
       | { readonly failed: true }
+      /** The page navigated after the snapshot the action was chosen from: nothing was done; look again. */
+      | { readonly stale: true }
       | { readonly outcome: ActOutcome };
+    /** Decisions dropped in a row because the page navigated under them (a page that never stops moving ends the task). */
+    let staleInRow = 0;
 
     /**
      * The code guards and the action itself: the ONE path every action takes, decided or planned (plan.ts). Nothing a
@@ -497,6 +503,10 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       if (offer.kind === 'pointer') {
         phase('deciding', sayOffer(offer));
         ({ instruction, end } = await guard(() => pointerInstruction(page)));
+      }
+      if (deps.target.changedSince?.(page)) {
+        record('ok', 'the page navigated after it was read: looking again');
+        return { stale: true };
       }
       phase('acting', sayOffer(offer));
       const { value: outcome, ms: actMs } = await timed(() =>
@@ -703,6 +713,21 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       const ms = now() - began;
       decisions += 1;
       decisionMs += ms;
+      if (deps.target.changedSince?.(decided)) {
+        staleInRow += 1;
+        pushTrace({
+          step: acted + 1,
+          action: 'decide',
+          say: SAY.decide,
+          rung: 1,
+          ms,
+          url: decided.url,
+          outcome: staleInRow >= MAX_STALE_IN_ROW ? 'stop' : 'ok',
+          note: 'the page navigated while deciding: the decision is dropped and the page read again',
+        });
+        if (staleInRow >= MAX_STALE_IN_ROW) return finish('blocked', 'page_keeps_navigating');
+        continue;
+      }
       const choice = answers['next_action'];
       const checks = {
         goalMet: probability(answers['goal_met']),
@@ -857,6 +882,12 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       if ('stop' in executed) return executed.stop;
       // done_after speaks of next_action plus the planned actions: it holds for the next look only when all of them ran.
       expectDone = false;
+      if ('stale' in executed) {
+        staleInRow += 1;
+        if (staleInRow >= MAX_STALE_IN_ROW) return finish('blocked', 'page_keeps_navigating');
+        continue;
+      }
+      staleInRow = 0;
       if ('failed' in executed) continue;
       // A decided action that was itself unsure (confirmed only by a retry) carries no plan.
       if (confirmNote) continue;
@@ -914,6 +945,10 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
           });
         });
         if ('stop' in result) return result.stop;
+        if ('stale' in result) {
+          ended = 'the page navigated before a planned action';
+          break;
+        }
         if ('failed' in result) {
           ended = 'a planned action failed';
           break;

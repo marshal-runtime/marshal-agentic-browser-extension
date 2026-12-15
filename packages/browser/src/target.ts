@@ -299,6 +299,11 @@ export interface Target {
   /** All visible text, capped by the backend. */
   fullText(): Promise<string>;
   close(): Promise<void>;
+  /**
+   * A navigation to another document started after `snapshot` was taken (a late one, set off by an earlier action or
+   * by the page itself): a decision made from that snapshot is stale. Absent on a backend that cannot tell.
+   */
+  changedSince?(snapshot: Snapshot): boolean;
   screencast?(
     opts: ScreencastOptions,
     onFrame: (jpegBase64: string, meta: ScreencastFrameMeta) => void,
