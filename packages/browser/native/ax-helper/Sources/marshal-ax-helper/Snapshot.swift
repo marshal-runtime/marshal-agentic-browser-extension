@@ -403,6 +403,34 @@ enum Snapshot {
     return out
   }
 
+  /// The app's menu commands, read without opening a menu: each enabled item of each menu-bar menu, one level deep,
+  /// labelled "Menu > Item". AXPress on such an item runs its command while the menu stays closed, so nothing opens on
+  /// screen: the app's own commands (File > New, Format > Make Plain Text) with no real input. The Apple menu (the menu
+  /// bar's first item) holds the Mac's commands, not the app's (Log Out, Restart, Force Quit), and is never listed;
+  /// items that only open a submenu and separators are left out. The frame is zero: a closed menu has no place on screen.
+  static func menuCommands(appElement: AXUIElement, cache: ElementCache, limit: Int = 150) -> [SnapshotElement] {
+    guard let menuBarRaw = AXAttr.value(appElement, kAXMenuBarAttribute as String) else { return [] }
+    let menuBar = menuBarRaw as! AXUIElement
+    var out: [SnapshotElement] = []
+    for (index, item) in AXAttr.children(menuBar).enumerated() where index > 0 && AXAttr.role(item) == "AXMenuBarItem" {
+      guard let menuTitle = AXAttr.string(item, kAXTitleAttribute as String), !menuTitle.isEmpty else { continue }
+      for menu in AXAttr.children(item) where AXAttr.role(menu) == "AXMenu" {
+        for menuItem in AXAttr.children(menu) where AXAttr.role(menuItem) == "AXMenuItem" {
+          if out.count >= limit { return out }
+          guard let title = AXAttr.string(menuItem, kAXTitleAttribute as String), !title.isEmpty else { continue }
+          guard AXAttr.bool(menuItem, kAXEnabledAttribute as String) ?? true else { continue }
+          if AXAttr.children(menuItem).contains(where: { AXAttr.role($0) == "AXMenu" }) { continue }
+          out.append(SnapshotElement(
+            id: cache.register(menuItem), role: "AXMenuItem", label: menuTitle + " > " + title, value: nil, enabled: true,
+            editable: false, checked: nil, expanded: nil, selected: nil, frame: .zero, offscreen: false,
+            actions: AXAttr.actionNames(menuItem)
+          ))
+        }
+      }
+    }
+    return out
+  }
+
   /// The first scroll area's vertical scroll bar under `element` (depth-bounded), the one Accessibility scroll path.
   static func verticalScrollBar(in element: AXUIElement, depth: Int = 0) -> AXUIElement? {
     if depth > 12 { return nil }

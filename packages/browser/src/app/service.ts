@@ -62,7 +62,8 @@ export const APP_INSTRUCTIONS = {
   needsOwner:
     'Is the next step one only the person should take: sending something to someone, deleting or overwriting data, paying, signing in, or granting access, when the goal does not ask for exactly that?',
   pageReady:
-    'Has the app window finished loading (it is not blank and not showing only a spinner or progress placeholder)?',
+    'Has the app window finished loading (it is not blank and not showing only a spinner or progress placeholder)? ' +
+    'An app with no window open has nothing loading: that counts as ready.',
 } as const;
 
 interface AppSession {

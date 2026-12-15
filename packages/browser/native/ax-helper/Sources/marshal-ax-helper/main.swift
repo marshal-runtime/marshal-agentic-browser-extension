@@ -46,6 +46,8 @@ func handleSnapshot(_ request: [String: Any]) -> [String: Any] {
   let debug = request["debug"] as? Bool ?? false
   // Menus open on screen when pressed, so they are offered only when the caller allowed taking focus.
   let menus = request["menus"] as? Bool ?? false
+  // Without that: the menus' commands, read and pressed with every menu closed (Snapshot.menuCommands).
+  let menuCommands = request["menuCommands"] as? Bool ?? false
 
   // Always one named process: never "whatever is frontmost".
   guard let pid, let app = Apps.resolve(bundleId: nil, pid: pid) else {
@@ -54,6 +56,10 @@ func handleSnapshot(_ request: [String: Any]) -> [String: Any] {
   let resolvedPid = Int(app.processIdentifier)
   var appElement = AXUIElementCreateApplication(app.processIdentifier)
   let isFirstSnapshot = !manualAccessibilityEnabledPids.contains(resolvedPid)
+  func menuList() -> [SnapshotElement] {
+    menus ? Snapshot.menuBar(appElement: appElement, cache: cache)
+      : menuCommands ? Snapshot.menuCommands(appElement: appElement, cache: cache) : []
+  }
 
   func walkOnce(_ app: AXUIElement) -> (WalkResult, (element: AXUIElement, title: String, frame: CGRect))? {
     guard let win = Snapshot.window(for: app) else { return nil }
@@ -75,14 +81,14 @@ func handleSnapshot(_ request: [String: Any]) -> [String: Any] {
     // still needs something actionable, so fall back to the app's menu bar
     // instead of hard-erroring - "File > New Window" etc. is always reachable.
     cache.reset()
-    let menuElements = menus ? Snapshot.menuBar(appElement: appElement, cache: cache) : []
+    let menuElements = menuList()
     func menuElementJson(_ e: SnapshotElement) -> [String: Any] {
       [
         "id": e.id, "role": e.role, "label": e.label,
         "x": Int(e.frame.origin.x), "y": Int(e.frame.origin.y),
         "w": Int(e.frame.width), "h": Int(e.frame.height),
         "offscreen": false, "enabled": e.enabled, "editable": false,
-        "actions": e.actions, "where": "top",
+        "actions": e.actions, "where": e.frame.isEmpty ? "menu bar" : "top",
       ]
     }
     let elements = menuElements.map(menuElementJson)
@@ -189,12 +195,12 @@ func handleSnapshot(_ request: [String: Any]) -> [String: Any] {
       "x": Int(e.frame.origin.x), "y": Int(e.frame.origin.y),
       "w": Int(e.frame.width), "h": Int(e.frame.height),
       "offscreen": false, "enabled": e.enabled, "editable": false,
-      "actions": e.actions, "where": "top",
+      "actions": e.actions, "where": e.frame.isEmpty ? "menu bar" : "top",
     ]
   }
   // Menu bar candidates are appended AFTER the final walkOnce's cache.reset(),
   // so their registered ids never collide with window-content element ids.
-  let menuElements = menus ? Snapshot.menuBar(appElement: appElement, cache: cache).map(menuElementJson) : []
+  let menuElements = menuList().map(menuElementJson)
   let elements = result.onScreen.map(elementJson) + result.offScreen.map(elementJson) + menuElements
   let markerList: [Any] = [
     app.bundleIdentifier ?? "", win.title, [win.frame.minX, win.frame.minY, win.frame.width, win.frame.height],
@@ -299,6 +305,15 @@ func dispatch(_ request: [String: Any]) -> [String: Any] {
       payload["window"] = NSNull()
     }
     return okResponse(id, payload)
+  case "reopen":
+    // The Dock icon's click (a reopen event) without activating the app: background-safe, so no opt-in.
+    guard let pid else { return errorResponse(id, "missing \"pid\"") }
+    let result = Apps.reopen(pid: pid)
+    guard result.found else { return errorResponse(id, "no running app with that pid") }
+    let window: Any = result.window.map {
+      ["title": $0.title, "x": Int($0.frame.minX), "y": Int($0.frame.minY), "w": Int($0.frame.width), "h": Int($0.frame.height)] as [String: Any]
+    } ?? NSNull()
+    return okResponse(id, ["window": window])
   case "find":
     return Find.handle(request, cache: cache)
   case "read":

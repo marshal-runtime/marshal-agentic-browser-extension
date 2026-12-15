@@ -129,6 +129,8 @@ const ROLE_NAMES: Readonly<Record<string, string>> = {
 };
 
 const TEXT_LIMIT = 6000;
+/** The node of the offered "open a window" action (an app with no window): the helper's reopen, not an element. */
+const REOPEN_NODE = 'reopen:';
 const OCR_MIN_CONFIDENCE = 0.3;
 
 export class AppTarget implements Target {
@@ -170,7 +172,12 @@ export class AppTarget implements Target {
 
   async snapshot(): Promise<Snapshot> {
     const allowReal = this.options.allowRealInput === true;
-    const raw = await this.helper({ op: 'snapshot', menus: allowReal }, 15_000);
+    // Menus that open on screen only with real input allowed; otherwise their commands, read and pressed with every menu
+    // closed (an app with no window open still offers File > New).
+    const raw = await this.helper(
+      { op: 'snapshot', menus: allowReal, menuCommands: !allowReal },
+      15_000,
+    );
     if (!raw.ok) throw new Error(`APP_SNAPSHOT_FAILED: ${raw.error ?? 'unknown error'}`);
     const window = raw['window'] as {
       title: string;
@@ -192,6 +199,24 @@ export class AppTarget implements Target {
       elements.push(element);
       this.entries.set(ref, { element, frame: [item.x, item.y, item.w, item.h], ocr: false });
     }
+    if (!window) {
+      // An app with no window still opens one the way a click on its Dock icon does (a reopen event; the app is not
+      // brought forward), so a goal that needs a document or the main window has a step to take.
+      const ref = `e${String(elements.length + 1)}`;
+      const element: SnapshotElement = {
+        ref,
+        role: 'app action',
+        label: `Open a window of ${this.options.app.name} (what a click on its Dock icon does)`,
+        tag: 'reopen',
+        type: '',
+        kind: 'click',
+        where: 'Dock',
+        box: [0, 0, 0, 0],
+        node: REOPEN_NODE,
+      };
+      elements.push(element);
+      this.entries.set(ref, { element, frame: [0, 0, 0, 0], ocr: false });
+    }
     let text = typeof raw['text'] === 'string' ? raw['text'] : '';
     if (this.options.ocr && window && this.labelled(elements) < (this.options.ocrBelow ?? 8)) {
       text = await this.addOcr(elements, text, origin, allowReal);
@@ -201,7 +226,9 @@ export class AppTarget implements Target {
     return {
       url: `app://${this.options.app.bundleId}/${encodeURIComponent(window?.title ?? '')}`,
       title,
-      text: window ? this.lastText : `${this.options.app.name} has no open window.`,
+      text: window
+        ? this.lastText
+        : `${this.options.app.name} has no open window. Its menu commands are listed (Menu > Item), and opening a window the way its Dock icon does.`,
       elements,
       canScrollDown: raw['canScrollDown'] === true,
       canScrollUp: raw['canScrollUp'] === true,
@@ -276,6 +303,17 @@ export class AppTarget implements Target {
         if (!entry) return { ok: false, error: `unknown ref ${action.ref}: take a new snapshot` };
         if (entry.element.secret === true)
           return { ok: false, error: 'a password field is never touched' };
+        if (entry.element.node === REOPEN_NODE) {
+          if (action.kind !== 'click') return { ok: false, error: 'opening a window is a click' };
+          const reopened = await this.helper({ op: 'reopen' }, 15_000);
+          if (!reopened.ok) return outcomeOf(reopened);
+          return reopened['window']
+            ? { ok: true }
+            : {
+                ok: false,
+                error: `${this.options.app.name} opened no window when asked as its Dock icon asks`,
+              };
+        }
         if (entry.ocr) {
           if (action.kind !== 'click')
             return { ok: false, error: 'text read from the screen cannot be typed into' };
@@ -358,7 +396,8 @@ export class AppTarget implements Target {
       const entry = this.entries.get(element.ref);
       if (!entry) return [];
       const [x, y, w, h] = entry.frame;
-      return [{ ref: element.ref, x, y, w, h }];
+      // A menu command has no place on screen (its menu is closed): nothing to mark.
+      return w > 0 && h > 0 ? [{ ref: element.ref, x, y, w, h }] : [];
     });
     const response = await this.helper(
       {
