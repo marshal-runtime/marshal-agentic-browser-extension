@@ -159,6 +159,27 @@ Fewer and overlapping calls (`src/engine/plan.ts`, `values.ts`, `speculate.ts`, 
 - `stats.modelCalls` counts every model request of the task, the unused ones included; `stats.plannedActions` the
   actions taken from a plan.
 
+## The pointer: Dexter-1 as fallback hands
+
+Some steps have no element to act on: a drag, a hover menu, a right-click, a double-click, a canvas, a control with
+no label. On the managed backend, when [Dexter-1](https://github.com/Steelman-Labs/dexter) is installed, the decision
+gets one more choice, `pointer`. Decisions still routes every step. Picking `pointer` costs one schema call that writes
+the instruction (`Double-click the "Invoice 42" row`) and says when the gesture ends: `release` for a click,
+`status` for a double-click, drag, hover or scroll. When the host's default schema model refuses, `pointerModel` is
+asked once; otherwise the goal is the instruction.
+
+- **Server:** `DEXTER_URL` or `dexterUrl` (default `ws://127.0.0.1:8765/ws`). A local URL with nothing listening
+  starts `<dexterHome>/server/.venv/bin/dexter-server serve --device mlx` (default `~/.marshal/dexter/dexter`; the
+  first start downloads the weights). It and the sidecar stop after 10 idle minutes and when the extension stops.
+- **Input:** Dexter's own Python client runs as a stdio sidecar (`src/hands/sidecar.py`). It gets frames from the tab
+  screencast (with a drawn cursor) and sends its mouse events back, which go into the tab as CDP
+  `Input.dispatchMouseEvent`. The real cursor never moves.
+- **Where:** the managed Chrome only. The person's Chrome and apps answer `needs_input`. `browser.session.act` takes
+  `{kind: "pointer", instruction, end?}`, `browser.live.tools` has a `pointer` tool, and `browser.status` reports
+  `hands`.
+- A pointer gesture has no element, so the per-element guards do not see it; only the decision's `needs_owner`
+  question guards it.
+
 Models are reached only through the host's `marshal.models.decide` (marshal-sdk, or Marshal desktop when it offers
 it): the extension holds no provider URL, key or model name, and has no Jev dependency.
 
@@ -288,7 +309,7 @@ own Chrome). Marshal's permission is per capability, so the input does not chang
 
 `chromePath`, `profileRoot`, `headed`, `artifactDir`, `minConfidence`, `maxSteps`, `wallMs`, `vision`,
 `keepStepShots`, `planLength`, `valuePointers`, `speculativeExtract`, `userVision`, `axHelperPath`, `ocrHelperPath`, `ffmpegPath`,
-`bridgePort`, `chromeExtensionDir` (see `runtime-extension.json`).
+`bridgePort`, `chromeExtensionDir`, `dexterUrl`, `dexterHome`, `pointerModel` (see `runtime-extension.json`).
 Without `chromePath`, Chrome comes from `MARSHAL_BROWSER_CHROME`, then `MARSHAL_SDK_CHROME` (the Chrome a marshal-sdk host
 found), then the usual install paths. On Linux, Chrome gets `--disable-dev-shm-usage` (containers give /dev/shm 64 MB),
 and `--no-sandbox` only when the process runs as root (Chrome refuses to start as root otherwise).

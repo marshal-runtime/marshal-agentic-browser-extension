@@ -93,7 +93,7 @@
         },
         "pointerModel": {
           "type": "string",
-          "description": "The model that writes browser.task's one-line mouse instruction when the host's default schema model refuses; default gpt-5.4-mini."
+          "description": "A model for browser.task's one-line mouse instruction, asked only when the host's default schema model refuses (unset: the goal itself becomes the instruction then)."
         }
       },
       "additionalProperties": false

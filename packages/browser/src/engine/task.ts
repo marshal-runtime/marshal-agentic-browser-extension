@@ -250,8 +250,6 @@ const NEEDS_OWNER_INSTRUCTIONS =
 const PAGE_READY_INSTRUCTIONS =
   'Has the page finished loading (it is not blank and not showing only a spinner or skeleton placeholders)?';
 
-/** Asked for the pointer instruction when the host's default schema model refuses (configuration pointerModel overrides). */
-const POINTER_FALLBACK_MODEL = 'gpt-5.4-mini';
 const POINTER_QUESTION =
   'A mouse model will do the next step toward the goal on this page. Write its ONE instruction: start with the gesture (Click, Double-click, Right-click, Drag, Hover over, Scroll), then name the target by its visible text in double quotes, with its kind and where it is (e.g. Click the "Apply" button in the "Filters" panel). One target only. For a drag name the item and where it goes; for a slider name the value (Drag the "Price" slider to $200); to scroll, name the text that should become visible. Use what the screenshot shows, not element refs. The mouse model does the gesture the words suggest: for an item in a menu that is already open, say "in the open menu", never "context menu" or "right-click menu" (those make it right-click again). No final period. Also say when the gesture ends: release when it is over as soon as the mouse button comes up (a single click or right-click), status when the mouse model must keep going until the result shows (double-click, drag, slider, hover, scroll).';
 const POINTER_SCHEMA = {
@@ -968,8 +966,8 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       ...(images.length ? { images } : {}),
     };
     // The host's default schema model first; when it refuses (a retired model, a parameter it rejects), one retry with
-    // pointerModel. The goal itself is the last resort: Dexter reads it as one gesture.
-    for (const model of [undefined, deps.pointerModel ?? POINTER_FALLBACK_MODEL]) {
+    // pointerModel when the configuration names one. The goal itself is the last resort: Dexter reads it as one gesture.
+    for (const model of deps.pointerModel ? [undefined, deps.pointerModel] : [undefined]) {
       modelCalls += 1;
       try {
         const output = await deps.decider.extract(model ? { ...request, model } : request);
