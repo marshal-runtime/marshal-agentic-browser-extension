@@ -91,6 +91,10 @@
           "type": "string",
           "description": "The Dexter repository (github.com/Steelman-Labs/dexter) with server/.venv; default ~/.marshal/dexter/dexter."
         },
+        "pointerOffer": {
+          "type": "boolean",
+          "description": "Offer the Dexter mouse model (pointer) to browser.task and Live's single-step tools. Off by default: gestures by code cover what it did, and a wrong pick costs about 10 s and 2.7 GB."
+        },
         "pointerModel": {
           "type": "string",
           "description": "A model for browser.task's one-line mouse instruction, asked only when the host's default schema model refuses (unset: the goal itself becomes the instruction then)."

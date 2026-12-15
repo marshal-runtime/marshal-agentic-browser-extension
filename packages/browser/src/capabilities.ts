@@ -19,7 +19,7 @@ import type {
 } from './contracts.js';
 import { DecideError, type Decider } from './engine/decider.js';
 import { describeElement } from './engine/offers.js';
-import { LiveTools, type Kind as LiveKind } from './live/live.js';
+import { LiveTools, type Kind as LiveKind, type LiveTaskInput } from './live/live.js';
 import { markTextScript, type MarkTextResult } from './page/mark-text.js';
 import { runTask, type EngineSettings, type TaskInput } from './engine/task.js';
 import { speedSettings, type SpeedConfiguration } from './engine/speed-settings.js';
@@ -50,6 +50,11 @@ export interface BrowserConfiguration
   readonly artifactDir?: string;
   /** The model that writes the pointer instruction when the host's default schema model refuses. */
   readonly pointerModel?: string;
+  /**
+   * Offer the Dexter mouse model (`pointer`) to browser.task's decision and to Live's single-step tools. Off by default:
+   * 84 bench runs with gestures by code never chose it, and a wrong pick costs about 10 s and 2.7 GB to start it.
+   */
+  readonly pointerOffer?: boolean;
   readonly minConfidence?: number;
   readonly maxSteps?: number;
   readonly wallMs?: number;
@@ -123,6 +128,16 @@ export class BrowserService {
     this.live = new LiveTools({
       invoke: async (name, args) =>
         (await this.invoke(name, args)).output as Record<string, unknown>,
+      startTask: (input, context) =>
+        this.startLiveTask(input, context as InvocationContext | undefined),
+      taskResult: async (taskId) => {
+        const entry = this.lifecycle.tasks.get(taskId);
+        return entry ? entry.done : { ok: false, status: 'failed', error: 'no such task' };
+      },
+      cancelTask: async (taskId) => {
+        await this.lifecycle.tasks.cancel(taskId);
+      },
+      scriptsFor: (url) => this.scriptsFor(url),
       markText: async (id, text) => {
         const session = this.sessions.get(id);
         if (!session || session.tab.isClosed) return { found: false };
@@ -219,7 +234,12 @@ export class BrowserService {
         case 'browser.status':
           return { output: await this.status(decider, bridge) };
         case 'browser.live.tools':
-          return { output: this.live.spec(args['kind'] === 'app' ? 'app' : 'browser') };
+          return {
+            output: this.live.spec(args['kind'] === 'app' ? 'app' : 'browser', {
+              steps: args['steps'] === true,
+              pointer: this.configuration.pointerOffer === true,
+            }),
+          };
         case 'browser.live.tool':
           return {
             output: await this.live.run(
@@ -230,6 +250,7 @@ export class BrowserService {
                 string,
                 unknown
               >,
+              context,
             ),
           };
         case 'browser.chrome.install':
@@ -329,6 +350,49 @@ export class BrowserService {
       default:
         throw new Error(`BROWSER_UNKNOWN_CAPABILITY: ${name}`);
     }
+  }
+
+  /**
+   * Live's `do` and `run`: the browser.task engine on the session's own tab (or app window), registered like any
+   * task, so browser.task.cancel, Live's `stop` and the call's end all reach the same AbortSignal.
+   */
+  private async startLiveTask(
+    input: LiveTaskInput,
+    context?: InvocationContext,
+  ): Promise<{ readonly taskId: string } | { readonly error: string }> {
+    const decider = this.deciderFor(context);
+    const args: Record<string, unknown> = {
+      sessionId: input.sessionId,
+      goal: input.goal,
+      values: input.values,
+      ...(input.script ? { script: input.script } : {}),
+      wait: false,
+    };
+    if (this.apps.owns(input.sessionId)) {
+      const goal = input.goal.trim();
+      if (goal.length < 3) return { error: 'goal is required' };
+      const entry = this.lifecycle.tasks.start(goal, (task) =>
+        this.apps.task(args, decider, goal, task.controller.signal),
+      );
+      return { taskId: entry.id };
+    }
+    const started = await this.task(args, decider, this.bridgeFor?.(context));
+    return typeof started['taskId'] === 'string'
+      ? { taskId: started['taskId'] }
+      : {
+          error:
+            typeof started['error'] === 'string'
+              ? started['error']
+              : typeof started['reason'] === 'string'
+                ? started['reason']
+                : 'the task did not start',
+        };
+  }
+
+  /** Saved site scripts for a page's site (Phase 4, engine/scripts.ts). */
+  private scriptsFor(url: string): readonly { readonly name: string; readonly goal: string }[] {
+    void url;
+    return [];
   }
 
   async status(decider: Decider, bridge?: BridgeClient): Promise<Record<string, unknown>> {
@@ -676,7 +740,9 @@ export class BrowserService {
         {
           target: tab,
           decider,
-          ...(pointerCapable(tab) && this.hands.status().available
+          ...(this.configuration.pointerOffer === true &&
+          pointerCapable(tab) &&
+          this.hands.status().available
             ? {
                 hands: (instruction: string, end?: 'release' | 'status') =>
                   this.hands.run(tab, { instruction, ...(end ? { end } : {}) }),

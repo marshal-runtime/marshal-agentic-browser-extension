@@ -648,8 +648,14 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
     version: '0.2.0',
     title: 'Live page tools',
     description:
-      'The instructions and tool declarations a Gemini Live session (@marshal/live) uses to drive a browser tab (kind browser) or a Mac app (kind app). Run each tool with browser.live.tool.',
-    inputSchema: object({ kind: { enum: ['browser', 'app'] } }),
+      'The instructions and tool declarations a Gemini Live session (@marshal/live) uses to drive a browser tab (kind browser) or a Mac app (kind app). By default: do {goal, values} (the browser.task engine on the session, every gesture), run {script, values} (a saved site script), look, stop and a few ref-free extras. steps:true gives the single-step tools with element refs instead. Run each tool with browser.live.tool.',
+    inputSchema: object({
+      kind: { enum: ['browser', 'app'] },
+      steps: {
+        type: 'boolean',
+        description: 'The single-step tools with element refs (default false).',
+      },
+    }),
     outputSchema: object({
       ...OK_ERROR,
       kind: { type: 'string' },
@@ -663,7 +669,7 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
     version: '0.2.0',
     title: 'Run a Live page tool',
     description:
-      'Runs one tool from browser.live.tools (look, click, type, press, scroll, go_to, back, select_text, copy, history; in managed Chrome also the mouse gestures by code double_click, right_click, hover, drag, set_value and click_at, and pointer: a slow mouse gesture by the Dexter model) on a session and answers with ok and the page as it now stands.',
+      'Runs one tool from browser.live.tools: do / run (a goal or a saved script through the browser.task engine on the session; answers when done, needing the owner or unsure, with its steps and the page), stop (cancels a running do or run at once), look; or a single-step tool (look, click, type, press, scroll, go_to, back, select_text, copy, history; in managed Chrome also the gestures by code double_click, right_click, hover, drag, set_value and click_at; pointer, the Dexter mouse model, only when pointerOffer is on) on a session and answers with ok and the page as it now stands.',
     inputSchema: object({
       sessionId: { type: 'string' },
       kind: { enum: ['browser', 'app'] },
