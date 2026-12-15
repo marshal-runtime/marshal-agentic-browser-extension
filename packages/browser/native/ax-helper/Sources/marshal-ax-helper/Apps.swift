@@ -182,6 +182,37 @@ enum Apps {
     return args
   }
 
+  /// What a click on the app's Dock icon does, without bringing it forward: the system's reopen event to the running app
+  /// (NSWorkspace opening it again with activates false), after which most apps with no window open one (a new document,
+  /// their main window, or an open panel). Waits up to 3 s for a window; nil when none came.
+  /// How many running apps share this app's bundle id (itself included; 1 when it has none).
+  static func copies(of app: NSRunningApplication) -> Int {
+    guard let bundleId = app.bundleIdentifier else { return 1 }
+    return NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == bundleId }.count
+  }
+
+  static func reopen(pid: Int) -> (found: Bool, copies: Int, window: (title: String, frame: CGRect)?) {
+    guard let app = resolve(bundleId: nil, pid: pid), let url = app.bundleURL else { return (false, 0, nil) }
+    // The reopen is addressed to the bundle, not the pid: with two copies running it may open a window in the other one.
+    let copies = copies(of: app)
+    guard copies == 1 else { return (true, copies, nil) }
+    let configuration = NSWorkspace.OpenConfiguration()
+    configuration.activates = false
+    configuration.addsToRecentItems = false
+    let semaphore = DispatchSemaphore(value: 0)
+    NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, _ in semaphore.signal() }
+    _ = semaphore.wait(timeout: .now() + 5)
+    let appElement = AXUIElementCreateApplication(app.processIdentifier)
+    var waited = 0
+    var window = Snapshot.window(for: appElement)
+    while window == nil, waited < 3_000 {
+      Thread.sleep(forTimeInterval: 0.2)
+      waited += 200
+      window = Snapshot.window(for: appElement)
+    }
+    return (true, 1, window.map { ($0.title, $0.frame) })
+  }
+
   @discardableResult
   static func focus(bundleId: String?, pid: Int?) -> Bool {
     guard let app = resolve(bundleId: bundleId, pid: pid) else { return false }

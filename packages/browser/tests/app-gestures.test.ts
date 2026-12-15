@@ -129,3 +129,151 @@ describe('app target: gestures by Accessibility action', () => {
     ]);
   });
 });
+
+describe('app target: menu commands without real input', () => {
+  /** An app with no window open: the helper answers its menu commands, zero-sized (their menus are closed). */
+  function noWindow(
+    reopenedWindow: unknown = null,
+    copies = 1,
+  ): AxCaller & { requests: AxHelperRequest[] } {
+    const requests: AxHelperRequest[] = [];
+    return {
+      requests,
+      call(request: AxHelperRequest): Promise<AxHelperResponse> {
+        requests.push(request);
+        if (request.op === 'snapshot')
+          return Promise.resolve({
+            ok: true,
+            window: null,
+            copies,
+            text: 'No window is open for TextEdit',
+            elements: [
+              {
+                id: 'm1',
+                role: 'AXMenuItem',
+                label: 'File > New',
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+                where: 'menu bar',
+                actions: ['AXPress'],
+              },
+              {
+                id: 'm2',
+                role: 'AXMenuItem',
+                label: 'File > Open…',
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+                where: 'menu bar',
+                actions: ['AXPress'],
+              },
+            ],
+          } as unknown as AxHelperResponse);
+        if (request.op === 'screenshot')
+          return Promise.resolve({
+            ok: true,
+            data: 'AAAA',
+            mimeType: 'image/png',
+          } as AxHelperResponse);
+        if (request.op === 'reopen')
+          return Promise.resolve({
+            ok: true,
+            window: reopenedWindow,
+          } as unknown as AxHelperResponse);
+        return Promise.resolve({ ok: true } as AxHelperResponse);
+      },
+    };
+  }
+
+  it('offers opening a window the way the Dock icon does, after the menu commands, and asks the helper to reopen', async () => {
+    const ax = noWindow({ title: 'Untitled', x: 100, y: 100, w: 600, h: 400 });
+    const app = new AppTarget({
+      app: { pid: 9, bundleId: 'com.apple.TextEdit', name: 'TextEdit' },
+      ax,
+    });
+    const snapshot = await app.snapshot();
+    expect(snapshot.elements.map((element) => element.ref)).toEqual(['e1', 'e2', 'e3']);
+    expect(snapshot.elements[2]).toMatchObject({ kind: 'click', node: 'reopen:' });
+    const offers = buildOffers(snapshot, {
+      values: {},
+      lastTyped: null,
+      canGoBack: false,
+      gestures: true,
+    });
+    expect(offers.some((offer) => offer.action === 'click e3')).toBe(true);
+    expect(await app.act({ kind: 'click', ref: 'e3' })).toEqual({ ok: true });
+    expect(ax.requests.at(-1)).toMatchObject({ op: 'reopen', pid: 9 });
+    expect(ax.requests.at(-1)).not.toHaveProperty('allowForeground');
+  });
+
+  it('marks a state with no window as ready, so the engine does not ask whether it has loaded', async () => {
+    const app = new AppTarget({
+      app: { pid: 9, bundleId: 'com.apple.TextEdit', name: 'TextEdit' },
+      ax: noWindow(),
+    });
+    expect((await app.snapshot()).ready).toBe(true);
+  });
+
+  it('does not offer the reopen when two copies of the app run, and says why', async () => {
+    const app = new AppTarget({
+      app: { pid: 9, bundleId: 'com.apple.TextEdit', name: 'TextEdit' },
+      ax: noWindow(null, 2),
+    });
+    const snapshot = await app.snapshot();
+    expect(snapshot.elements.map((element) => element.node)).toEqual(['m1', 'm2']);
+    expect(snapshot.text).toContain('2 copies');
+  });
+
+  it('says so when the reopen opened no window', async () => {
+    const ax = noWindow(null);
+    const app = new AppTarget({
+      app: { pid: 9, bundleId: 'com.apple.TextEdit', name: 'TextEdit' },
+      ax,
+    });
+    await app.snapshot();
+    const outcome = await app.act({ kind: 'click', ref: 'e3' });
+    expect(outcome.ok).toBe(false);
+  });
+
+  it("asks for the menus' commands, not open menus, and offers File > New as a click that is an AXPress", async () => {
+    const ax = noWindow();
+    const app = new AppTarget({
+      app: { pid: 9, bundleId: 'com.apple.TextEdit', name: 'TextEdit' },
+      ax,
+    });
+    const snapshot = await app.snapshot();
+    expect(ax.requests[0]).toMatchObject({
+      op: 'snapshot',
+      menus: false,
+      menuCommands: true,
+      pid: 9,
+    });
+    const offers = buildOffers(snapshot, {
+      values: {},
+      lastTyped: null,
+      canGoBack: false,
+      gestures: true,
+    });
+    const fileNew = offers.find((offer) => offer.element?.label === 'File > New');
+    expect(fileNew).toMatchObject({ action: 'click e1', kind: 'click' });
+    expect(fileNew?.description).toBe('click menu item "File > New", menu bar');
+    await app.act({ kind: 'click', ref: 'e1' });
+    expect(ax.requests.at(-1)).toMatchObject({ op: 'press', nodeId: 'm1', pid: 9 });
+  });
+
+  it("with real input allowed it reads the menu bar as before, and a closed menu's command is never marked on a screenshot", async () => {
+    const ax = noWindow();
+    const app = new AppTarget({
+      app: { pid: 9, bundleId: 'com.apple.TextEdit', name: 'TextEdit' },
+      ax,
+      allowRealInput: true,
+    });
+    const snapshot = await app.snapshot();
+    expect(ax.requests[0]).toMatchObject({ op: 'snapshot', menus: true, menuCommands: false });
+    await app.screenshot({ marks: snapshot.elements });
+    expect(ax.requests.at(-1)).toMatchObject({ op: 'screenshot', marks: [] });
+  });
+});

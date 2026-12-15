@@ -997,10 +997,14 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
           type: 'predicate',
           instructions: deps.instructions?.needsOwner ?? NEEDS_OWNER_INSTRUCTIONS,
         },
-        page_ready: {
-          type: 'predicate',
-          instructions: deps.instructions?.pageReady ?? PAGE_READY_INSTRUCTIONS,
-        },
+        ...(decided.ready === true
+          ? {}
+          : {
+              page_ready: {
+                type: 'predicate' as const,
+                instructions: deps.instructions?.pageReady ?? PAGE_READY_INSTRUCTIONS,
+              },
+            }),
         ...planAsk.questions,
         ...valueQuestionsFor(offers),
         ...(fields && numbered ? valueQuestions(fields, numbered) : {}),
@@ -1072,7 +1076,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       const checks = {
         goalMet: probability(answers['goal_met']),
         needsOwner: probability(answers['needs_owner']),
-        pageReady: probability(answers['page_ready'], 1),
+        pageReady: decided.ready === true ? 1 : probability(answers['page_ready'], 1),
       };
       const timing = { snapMs, ...(shotMs === undefined ? {} : { shotMs }) };
       if (choice?.type !== 'choice') {
