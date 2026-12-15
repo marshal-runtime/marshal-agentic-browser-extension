@@ -17,6 +17,11 @@ import { sayOffer } from './say.js';
 import type { Snapshot, SnapshotElement } from '../target.js';
 
 export const SCRIPTS_DIR = path.join(os.homedir(), '.marshal', 'browser', 'scripts');
+
+/** Where scripts live: MARSHAL_BROWSER_SCRIPTS_DIR when set (the tests give each test its own), else SCRIPTS_DIR. */
+export function defaultScriptsDir(): string {
+  return process.env['MARSHAL_BROWSER_SCRIPTS_DIR'] || SCRIPTS_DIR;
+}
 /** Steps a script holds at most (a longer run is not saved: it is not a repeatable flow). */
 const MAX_STEPS = 30;
 /** New lines kept as a step's check. */
@@ -265,7 +270,7 @@ function siteOfStart(start: string): string | null {
 
 /** Scripts on disk, one JSON file per site. */
 export class ScriptStore {
-  constructor(private readonly dir: string = SCRIPTS_DIR) {}
+  constructor(private readonly dir: string = defaultScriptsDir()) {}
 
   private file(site: string): string {
     return path.join(this.dir, `${site.replace(/[^a-z0-9.-]/gi, '_')}.json`);

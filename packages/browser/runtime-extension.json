@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "identity": "@marshal/browser",
   "displayName": "Browser",
-  "version": "0.5.1-live.29",
+  "version": "0.5.1-live.30",
   "entrypoint": "dist/runtime.cjs",
   "moduleFormat": "commonjs-bundle-v1",
   "configuration": {
@@ -24,6 +24,10 @@
         "artifactDir": {
           "type": "string",
           "description": "Where screenshots and videos are saved; default <tmp>/marshal-browser/artifacts."
+        },
+        "scriptsDir": {
+          "type": "string",
+          "description": "Where site scripts are kept; default MARSHAL_BROWSER_SCRIPTS_DIR, else ~/.marshal/browser/scripts."
         },
         "minConfidence": {
           "type": "number"

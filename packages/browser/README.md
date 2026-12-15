@@ -332,7 +332,7 @@ own Chrome). Marshal's permission is per capability, so the input does not chang
 
 ## Configuration
 
-`chromePath`, `profileRoot`, `headed`, `artifactDir`, `minConfidence`, `maxSteps`, `wallMs`, `vision`,
+`chromePath`, `profileRoot`, `headed`, `artifactDir`, `scriptsDir`, `minConfidence`, `maxSteps`, `wallMs`, `vision`,
 `keepStepShots`, `planLength`, `valuePointers`, `speculativeExtract`, `userVision`, `axHelperPath`, `ocrHelperPath`, `ffmpegPath`,
 `bridgePort`, `chromeExtensionDir`, `dexterUrl`, `dexterHome`, `pointerModel` (see `runtime-extension.json`).
 Without `chromePath`, Chrome comes from `MARSHAL_BROWSER_CHROME`, then `MARSHAL_SDK_CHROME` (the Chrome a marshal-sdk host

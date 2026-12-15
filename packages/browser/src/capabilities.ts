@@ -50,6 +50,8 @@ export interface BrowserConfiguration
     SpeedConfiguration,
     HandsConfiguration {
   readonly artifactDir?: string;
+  /** Where site scripts are kept (default: MARSHAL_BROWSER_SCRIPTS_DIR, else ~/.marshal/browser/scripts). */
+  readonly scriptsDir?: string;
   /** The model that writes the pointer instruction when the host's default schema model refuses. */
   readonly pointerModel?: string;
   /**
@@ -100,8 +102,8 @@ export class BrowserService {
   private readonly live: LiveTools;
   /** The mouse model (src/hands): browser.task's `pointer` action and browser.session.act {kind: pointer}. */
   private readonly hands: DexterHands;
-  /** Site scripts saved by tasks that ended done (~/.marshal/browser/scripts), replayed before deciding. */
-  private readonly scripts = new ScriptStore();
+  /** Site scripts saved by tasks that ended done (configuration scriptsDir), replayed before deciding. */
+  private readonly scripts: ScriptStore;
 
   constructor(
     private readonly deciderFor: (context?: InvocationContext) => Decider,
@@ -110,6 +112,7 @@ export class BrowserService {
     appDeps: Partial<AppServiceDeps> = {},
     execute?: RuntimeExecuteFn,
   ) {
+    this.scripts = new ScriptStore(configuration.scriptsDir);
     this.launcher = new ChromeLauncher(configuration);
     this.hands = new DexterHands(configuration);
     this.apps = new AppService({
