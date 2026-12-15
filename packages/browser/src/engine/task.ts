@@ -387,6 +387,8 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
   /** A step the script format cannot hold (the Dexter pointer) makes the run unsaveable. */
   let unrecordable = false;
   let usedScript: SiteScript | null = null;
+  /** The page the last decision read: the next one on the same page may read only what changed (pageChange). */
+  let lastDecided: { url: string; text: string } | null = null;
   let scriptMiss: string | undefined;
   /** A fresh page fills in the check of the step before it: the path and what it shows that it did not before. */
   const fillExpect = (page: Snapshot): void => {
@@ -970,13 +972,14 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       try {
         const output = await guard(() =>
           deps.decider.judge({
-            state: promptOf(input.goal, decided, values, history),
+            state: promptOf(input.goal, decided, values, history, lastDecided),
             ...(images.length ? { images } : {}),
             questions,
           }),
         );
         answers = output.answers;
         inputTokens += output.usage?.input_tokens ?? 0;
+        lastDecided = { url: decided.url, text: decided.text };
       } catch (error) {
         if (error instanceof Cancelled) throw error;
         const code = error instanceof DecideError ? error.code : 'ERROR';
@@ -1526,6 +1529,41 @@ function holdsCallerValue(snapshot: Snapshot, values: Readonly<Record<string, st
   );
 }
 
+/** A page diff is sent instead of the page text only when the page is long enough for it to save something. */
+const DIFF_MIN_TEXT = 1200;
+/** ...and the change is at most this many characters. */
+const DIFF_MAX = 600;
+/** The page's first characters still go along with a diff, so the decision knows where it is. */
+const DIFF_HEAD = 300;
+
+/**
+ * What changed between the page of the last decision and this one, as +/- lines; null when it is another page, the
+ * page is short, or the change is not small (then the decision reads the whole page text as usual).
+ */
+export function pageChange(
+  previous: { readonly url: string; readonly text: string },
+  snapshot: Snapshot,
+): string | null {
+  if (previous.url !== snapshot.url) return null;
+  const before = clip(previous.text, PROMPT_TEXT);
+  const after = clip(snapshot.text, PROMPT_TEXT);
+  if (after.length < DIFF_MIN_TEXT || before === after) return null;
+  const lines = (text: string): string[] =>
+    text
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+  const was = lines(before);
+  const now = lines(after);
+  const wasSet = new Set(was);
+  const nowSet = new Set(now);
+  const added = now.filter((line) => !wasSet.has(line)).map((line) => `+ ${line}`);
+  const gone = was.filter((line) => !nowSet.has(line)).map((line) => `- ${line}`);
+  const diff = [...added, ...gone].join('\n');
+  if (!diff || diff.length > DIFF_MAX) return null;
+  return diff;
+}
+
 /**
  * The decision's state: goal, page, history, value NAMES, page text, elements. Wherever the page shows a caller value
  * (its text, a label, the address) the model reads `⟨value <name>⟩` instead (offers.ts maskValues), values of fewer than
@@ -1536,6 +1574,7 @@ export function promptOf(
   snapshot: Snapshot,
   values: Readonly<Record<string, string>>,
   history: readonly string[],
+  previous?: { readonly url: string; readonly text: string } | null,
 ): string {
   const head = maskValues(
     `Goal: ${goal}\nPage: ${snapshot.url} (${snapshot.title || 'no title'})\n` +
@@ -1553,7 +1592,11 @@ export function promptOf(
   const typing = names.length
     ? `Values you may type with \`type <ref> <name>\`: ${names.join(', ')}. Where the page shows one of them, you read ⟨value <name>⟩.\n`
     : 'No values were supplied to type.\n';
-  let out = `${head}${typing}Page text (data):\n${maskValues(clip(snapshot.text, PROMPT_TEXT), values)}\nElements (data):\n`;
+  const changed = previous ? pageChange(previous, snapshot) : null;
+  const pageText = changed
+    ? `Page text: the same page as the last decision. Its first lines (data):\n${maskValues(clip(snapshot.text, DIFF_HEAD), values)}\nWhat changed since the last decision, + new lines, - lines gone (data):\n${maskValues(changed, values)}\n`
+    : `Page text (data):\n${maskValues(clip(snapshot.text, PROMPT_TEXT), values)}\n`;
+  let out = `${head}${typing}${pageText}Elements (data):\n`;
   // A field that now holds a supplied value says which one, by name: the model never sees the values, so without
   // this it cannot tell its own typing landed (live python.org run: "asyncio" in the box, then "need_value").
   const holds = (element: Snapshot['elements'][number]): string => {
