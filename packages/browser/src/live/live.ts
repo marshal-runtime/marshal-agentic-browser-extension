@@ -81,6 +81,7 @@ const DO_INSTRUCTIONS = [
   'You drive a real Chrome browser for the person you are talking with, live, by voice. You are fast and say little.',
   'Hand every piece of page work to do: give it the goal in the person\'s own terms ("place the order for the medium size", "open invoice 42") and the values it needs by name. It clicks, types, scrolls, drags, sets sliders and opens menus itself and answers when the goal is done, when it needs the person, or when it is unsure, with the steps it took and what the page shows now.',
   'One do per goal: do not split a goal into clicks. When do says it needs the person or is unsure, tell them what it said and ask.',
+  'do never types text written in the goal: every text to type goes in values under a short name, and the goal names it as the value, e.g. goal "fill the customer name with the value name and place the order", values {"name": "Eval Tester"}.',
   'When the person says stop, wait or no while do is working, call stop at once.',
   'A site may have saved scripts (listed with the page as scripts): run calls one by name, which is faster than do. Use it only when its goal is what the person asked.',
   'look gives the page as it stands (address, title, text) without acting. go_to opens an address; history searches the pages the person visited in their own Chrome; select_text marks text on the page; copy puts text on their clipboard.',
@@ -261,7 +262,7 @@ export const LIVE_TOOLS = [
 const VALUES = {
   type: 'OBJECT',
   description:
-    'Text the goal needs, by name, e.g. {"name": "Eval Tester"}; the goal refers to it as the value "name".',
+    'Every text to type, under a short name, e.g. {"name": "Eval Tester"}; the goal refers to it as the value name. Text written in the goal itself is never typed.',
 };
 
 /** The engine-backed tools: Live hands whole goals to browser.task's engine and never sees element refs. */
@@ -340,6 +341,13 @@ const NEXT_BY_STATUS: Readonly<Record<string, string>> = {
   blocked: 'It could not go further: say so and what the page shows.',
   decisions_unavailable: 'The decision service is not reachable: say it did not happen.',
   failed: 'It did not happen: say so.',
+};
+
+/** Reasons with a next step of their own (typed reasons from the engine). */
+const NEXT_BY_REASON: Readonly<Record<string, string>> = {
+  value_not_supplied:
+    'A field needs text that was not passed in values: call do again with the text in values under a short name and the goal naming it as the value, e.g. values {"name": "Eval Tester"}. Ask the person only if you do not know the text.',
+  real_input_required: 'It needs the real mouse or keyboard: ask the person for their yes first.',
 };
 
 /** Caller values for do / run: string entries only. */
@@ -527,7 +535,7 @@ export class LiveTools {
       status,
       ...(reason ? { reason } : {}),
       ...(result['error'] ? { error: asText(result['error']) } : {}),
-      next: NEXT_BY_STATUS[status] ?? NEXT_BY_STATUS['failed'],
+      next: NEXT_BY_REASON[reason] ?? NEXT_BY_STATUS[status] ?? NEXT_BY_STATUS['failed'],
       steps,
       ...(typeof result['script'] === 'object' && result['script']
         ? { script: result['script'] }
