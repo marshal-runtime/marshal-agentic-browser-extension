@@ -276,6 +276,20 @@ export type PanelInput =
   | { readonly kind: 'key'; readonly key: PressKey; readonly modifiers: readonly Modifier[] }
   | { readonly kind: 'text'; readonly text: string };
 
+/**
+ * One mouse event from the mouse model (src/hands), in page CSS pixels. `buttons` is the held-button mask after the event
+ * (1 left, 2 right), `clickCount` counts a press within a double-click.
+ */
+export interface PointerEvent {
+  readonly type: 'move' | 'down' | 'up' | 'wheel';
+  readonly x: number;
+  readonly y: number;
+  readonly button: 'none' | 'left' | 'right';
+  readonly buttons: number;
+  readonly clickCount: number;
+  readonly deltaY: number;
+}
+
 export interface Target {
   readonly backend: BackendKind;
   readonly description: string;
@@ -324,4 +338,6 @@ export interface Target {
   readonly screencastConsumers?: number;
   /** Input from a person watching in the live panel (managed only; see PanelInput). */
   panelInput?(input: PanelInput): Promise<ActOutcome>;
+  /** One raw mouse event from the mouse model (managed only): never moves the real cursor. */
+  pointerInput?(event: PointerEvent): Promise<void>;
 }

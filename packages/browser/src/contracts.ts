@@ -216,6 +216,8 @@ export interface DecideSchemaInput {
   readonly schema: Readonly<Record<string, unknown>>;
   readonly context: string;
   readonly images?: readonly DecideImage[];
+  /** A model for this one call instead of the host's default (the pointer instruction's fallback). */
+  readonly model?: string;
 }
 
 export type DecideAnswer =

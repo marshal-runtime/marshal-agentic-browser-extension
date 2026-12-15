@@ -111,6 +111,11 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
         type: 'object',
         description: 'Whether session videos can be made: the ffmpeg in use, or why there is none.',
       },
+      hands: {
+        type: 'object',
+        description:
+          'Whether Dexter (the mouse model used for the pointer action in managed Chrome) is installed, and why not.',
+      },
       openSessions: { type: 'array' },
     }),
   },
@@ -185,7 +190,7 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
     version: '0.1.0',
     title: 'Do one action',
     description:
-      "One action in a session, with refs from the latest browser.session.snapshot: {kind: click|submit|hover, ref} | {kind: type, ref, text} | {kind: select, ref, value} | {kind: scroll, direction} | {kind: navigate, url} | {kind: back|forward|reload} | {kind: wait, ms} | {kind: press, key, modifiers} (named keys only; text goes through type) | {kind: upload, ref?, paths} (absolute file paths; ref: the button that opens the file chooser, or none for the page's only file input). A kind the backend cannot do returns status unsupported_on_backend. An action that opens a JavaScript dialog returns it in dialog: answer it with browser.session.dialog.",
+      'One action in a session, with refs from the latest browser.session.snapshot: {kind: click|submit|hover, ref} | {kind: type, ref, text} | {kind: select, ref, value} | {kind: scroll, direction} | {kind: navigate, url} | {kind: back|forward|reload} | {kind: wait, ms} | {kind: press, key, modifiers} (named keys only; text goes through type) | {kind: upload, ref?, paths} (absolute file paths; ref: the button that opens the file chooser, or none for the page\'s only file input) | {kind: pointer, instruction, end?} (managed Chrome: the Dexter-1 mouse model plays one short instruction such as \'Drag the card "Candle" to the "Done" column\' with real mouse events in the tab: drag, hover, right-click, double-click, canvas; end release|status, default status). A kind the backend cannot do returns status unsupported_on_backend. An action that opens a JavaScript dialog returns it in dialog: answer it with browser.session.dialog.',
     inputSchema: object(
       {
         sessionId: SESSION_ID,
@@ -206,9 +211,12 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
                 'hover',
                 'press',
                 'upload',
+                'pointer',
               ],
             },
             ref: { type: 'string' },
+            instruction: { type: 'string' },
+            end: { enum: ['release', 'status'] },
             text: { type: 'string' },
             value: { type: 'string' },
             url: { type: 'string' },
@@ -629,9 +637,14 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
     version: '0.2.0',
     title: 'Live page tools',
     description:
-      "The instructions and tool declarations a Gemini Live session (@marshal/live) uses to drive a browser tab (kind browser) or a Mac app (kind app). Run each tool with browser.live.tool.",
+      'The instructions and tool declarations a Gemini Live session (@marshal/live) uses to drive a browser tab (kind browser) or a Mac app (kind app). Run each tool with browser.live.tool.',
     inputSchema: object({ kind: { enum: ['browser', 'app'] } }),
-    outputSchema: object({ ...OK_ERROR, kind: { type: 'string' }, instructions: { type: 'string' }, tools: { type: 'array', items: { type: 'object' } } }),
+    outputSchema: object({
+      ...OK_ERROR,
+      kind: { type: 'string' },
+      instructions: { type: 'string' },
+      tools: { type: 'array', items: { type: 'object' } },
+    }),
   },
   {
     protocolVersion: '1.0.0',
@@ -639,7 +652,7 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
     version: '0.2.0',
     title: 'Run a Live page tool',
     description:
-      'Runs one tool from browser.live.tools (look, click, type, press, scroll, go_to, back, select_text, copy, history) on a session and answers with ok and the page as it now stands.',
+      'Runs one tool from browser.live.tools (look, click, type, press, scroll, go_to, back, select_text, copy, history, pointer: a mouse gesture by the Dexter model in managed Chrome) on a session and answers with ok and the page as it now stands.',
     inputSchema: object({
       sessionId: { type: 'string' },
       kind: { enum: ['browser', 'app'] },

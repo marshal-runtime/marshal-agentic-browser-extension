@@ -48,6 +48,8 @@ export function sayOffer(offer: Offer): string {
       return `Choosing an option in ${name}`;
     case 'submit':
       return `Sending ${name}`;
+    case 'pointer':
+      return 'Using the mouse';
     default:
       return 'Working on the page';
   }
