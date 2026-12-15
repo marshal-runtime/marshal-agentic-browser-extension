@@ -372,6 +372,12 @@ export interface Target {
   fullText(): Promise<string>;
   close(): Promise<void>;
   /**
+   * Lets go of anything a caller left held (a drag holding the mouse button): an abandoned drag is cancelled, not
+   * dropped. runTask calls it when a task starts and when it ends or is cancelled; close() does it too. Absent on a
+   * backend that never holds.
+   */
+  release?(): Promise<void>;
+  /**
    * A navigation to another document started after `snapshot` was taken (a late one, set off by an earlier action or
    * by the page itself): a decision made from that snapshot is stale. Absent on a backend that cannot tell.
    */

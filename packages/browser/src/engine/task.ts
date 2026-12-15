@@ -513,11 +513,16 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     startPageAnswers = triageStartPage(deps.decider, input.goal, input.startUrl);
   }
 
+  // A drag left held by an earlier caller would answer drag-held to every action; one this task leaves (a cancel
+  // between hold and release) must not outlive it.
+  await deps.target.release?.().catch(() => undefined);
   try {
     return await steps();
   } catch (error) {
-    if (error instanceof Cancelled) return finish('cancelled', 'cancelled_by_caller');
+    if (error instanceof Cancelled) return await finish('cancelled', 'cancelled_by_caller');
     throw error;
+  } finally {
+    await deps.target.release?.().catch(() => undefined);
   }
 
   async function steps(): Promise<TaskResult> {
