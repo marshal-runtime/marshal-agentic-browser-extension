@@ -23,7 +23,8 @@ describe('step engine: one decide call per step', () => {
     expect(result.status).toBe('done');
     expect(decider.judged).toHaveLength(2);
     const first = decider.judged[0];
-    // The four step questions, and the plan's questions (plan.ts: what comes after each element action) in the same request.
+    // The four step questions, ordered_run (two buttons or more), and the plan's questions (plan.ts: what comes after each
+    // element action) in the same request.
     expect(Object.keys(first?.questions ?? {}).sort()).toEqual([
       'after_1',
       'after_2',
@@ -31,6 +32,7 @@ describe('step engine: one decide call per step', () => {
       'goal_met',
       'needs_owner',
       'next_action',
+      'ordered_run',
       'page_ready',
       'plan_needs_owner',
     ]);

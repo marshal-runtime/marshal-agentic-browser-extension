@@ -61,7 +61,8 @@ describe('plan: several actions from one decision', () => {
       decisions: 2,
       plannedActions: 3,
       steps: 4,
-      modelCalls: 2,
+      // Each decision also asks its order check (the reversed list) beside it.
+      modelCalls: 4,
     });
     // One snapshot per decision and one before each planned action.
     expect(target.snapshots).toBe(5);
@@ -519,7 +520,8 @@ describe('values read in code from the line the confirming decision points at', 
     expect(result.status).toBe('done');
     expect(result.data).toEqual({ display: '54', total: 1234.5 });
     expect(decider.extracted).toHaveLength(0);
-    expect(result.stats.modelCalls).toBe(1);
+    // The decision and its order check.
+    expect(result.stats.modelCalls).toBe(2);
     // Each field is a choice whose options are the page's lines; the page text in the state is left as it was.
     expect(decider.judged[0]?.state).toContain('Page text (data):\nCalculator 54 Total 1,234.5\n');
     expect(decider.judged[0]?.state).not.toContain('[t');
@@ -628,7 +630,8 @@ describe('the extract started beside the decision that is likely the last', () =
     expect(result.data).toEqual({ price: 42 });
     expect(decider.extracted).toHaveLength(1);
     expect(decider.triaged).toHaveLength(1);
-    expect(result.stats).toMatchObject({ modelCalls: 3, unusedCalls: 0 });
+    // Triage, the decision, its order check and the extract.
+    expect(result.stats).toMatchObject({ modelCalls: 4, unusedCalls: 0 });
     expect(result.trace.find((step) => step.action === 'extract')?.note).toContain('beside');
     // The extract read the page before the marks were drawn: its screenshot comes first and carries no marks.
     expect(target.shots[0]?.marks).toBeUndefined();

@@ -38,7 +38,15 @@ import {
   type ScriptStore,
   type SiteScript,
 } from './scripts.js';
-import { PLAN_MAX, planQuestions, readPlan, relocate, structureOf } from './plan.js';
+import {
+  PLAN_MAX,
+  planQuestions,
+  readPlan,
+  relocate,
+  structureOf,
+  type PlannedStep,
+  type PlanRead,
+} from './plan.js';
 import { extractRequest, speculate, type Speculation } from './speculate.js';
 import { triageStartPage } from './triage.js';
 import {
@@ -187,6 +195,19 @@ export interface EngineSettings {
   readonly valuePointers: boolean;
   /** Start the want.data extract beside a decision that is likely the last one, instead of after it. */
   readonly speculativeExtract: boolean;
+  /**
+   * Every decision's next_action is asked a second time, beside it, with the page actions and the element lines in
+   * reverse order. A page action both orders pick is taken as before. Two different picks are a near-tie decided by
+   * where an option is listed, not by the page: it is taken only when one same_effect question says the two do the same
+   * thing; otherwise it is not pressed (see the gate in the step loop).
+   */
+  readonly orderCheck: boolean;
+  /**
+   * The decision also asks whether the rest of the goal is an ordered run of presses on single buttons (a number on a
+   * keypad). When it is, one schema answer writes the presses out and they are replayed like a plan: each re-found on a
+   * fresh snapshot and sent through the same guards.
+   */
+  readonly orderedRun: boolean;
 }
 
 export const DEFAULT_SETTINGS: EngineSettings = {
@@ -206,6 +227,8 @@ export const DEFAULT_SETTINGS: EngineSettings = {
   planLength: PLAN_MAX,
   valuePointers: true,
   speculativeExtract: true,
+  orderCheck: true,
+  orderedRun: true,
 };
 
 export interface EngineDeps {
@@ -331,6 +354,18 @@ const STOP_CHOICES: ReadonlySet<string> = new Set(['done', 'blocked', 'need_valu
 /** Picks that leave the page's state as it is: with a high goal_met they end the task rather than run. */
 const STILL_CHOICES: ReadonlySet<string> = new Set(['done', 'wait', 'scroll_down', 'scroll_up']);
 const MAX_WAITS_IN_ROW = 2;
+/** The reversed copy of next_action (settings.orderCheck), and the question asked when the two orders pick differently. */
+const REVERSED_KEY = 'next_action_reversed';
+const SAME_EFFECT_KEY = 'same_effect';
+const ORDERED_RUN_KEY = 'ordered_run';
+/** Written-out runs one task may take: a second covers a run cut short by a change on the page. */
+const MAX_ORDERED_RUNS = 2;
+// Measured 2026-12-15: 1.00 on all 7 Calculator stand-in states, 0.00 on all 35 decision states of the 14-task bench.
+// "Can the rest be done by pressing buttons ..." read 0.95-0.98 on books, menu and a single Apply click.
+const ORDERED_RUN_INSTRUCTIONS =
+  'Is this a keypad-style entry: the goal is reached by pressing several of the buttons shown here (digits, operators, keys) one after another, in an order the goal spells out, like a calculation on a calculator, a phone number on a dial pad, or a code on a PIN pad?';
+const ORDERED_RUN_QUESTION =
+  'Write out, in order, every button press still needed to reach the goal from what is shown now. The action history says what this task already pressed, and the display or fields show what is entered. Use the offered entries (click eN = the button it presses), one entry per press. Answer an empty list when the rest is not only presses of these buttons.';
 
 /** When a pointer gesture is over: at the button release, or when the mouse model says the result shows. */
 export type PointerEnd = 'release' | 'status';
@@ -582,6 +617,11 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       | { readonly outcome: ActOutcome };
     /** Decisions dropped in a row because the page navigated under them (a page that never stops moving ends the task). */
     let staleInRow = 0;
+    /** Near-ties (settings.orderCheck) since the last action: the first is re-decided on a fresh snapshot, the second stops. */
+    let tiesInRow = 0;
+    let orderedRuns = 0;
+    /** Why the written-out run failed (it is not asked again in this task), or ''. */
+    let orderedRunOff = '';
 
     /**
      * The code guards and the action itself: the ONE path every action takes, decided or planned (plan.ts). Nothing a
@@ -698,6 +738,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       acted += 1;
       waitsInRow = offer.kind === 'wait' ? waitsInRow + 1 : 0;
       firstPick = null;
+      tiesInRow = 0;
       missingRetried = false;
       if (outcome.navigated) navigated = true;
       const label =
@@ -979,6 +1020,11 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         ? numberText(decided.text, PROMPT_TEXT, values)
         : null;
       const planAsk = planQuestions(offers, settings.planLength);
+      const orderedRunAsked =
+        settings.orderedRun &&
+        !orderedRunOff &&
+        orderedRuns < MAX_ORDERED_RUNS &&
+        offers.filter((candidate) => candidate.kind === 'click' && candidate.element).length >= 2;
       const questions: Record<string, DecideQuestion> = {
         next_action: {
           type: 'choice',
@@ -1005,6 +1051,9 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
                 instructions: deps.instructions?.pageReady ?? PAGE_READY_INSTRUCTIONS,
               },
             }),
+        ...(orderedRunAsked
+          ? { [ORDERED_RUN_KEY]: { type: 'predicate', instructions: ORDERED_RUN_INSTRUCTIONS } }
+          : {}),
         ...planAsk.questions,
         ...valueQuestionsFor(offers),
         ...(fields && numbered ? valueQuestions(fields, numbered) : {}),
@@ -1013,14 +1062,26 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       const began = now();
       phase('deciding');
       modelCalls += 1;
+      let reversing: Promise<Readonly<Record<string, DecideAnswer>> | null> | null = null;
       try {
-        const output = await guard(() =>
+        const asking = guard(() =>
           deps.decider.judge({
             state: promptOf(input.goal, decided, values, history, lastDecided),
             ...(images.length ? { images } : {}),
             questions,
           }),
         );
+        // Started beside the decision: the check costs a second request's tokens, not its time.
+        if (settings.orderCheck)
+          reversing = askReversed(
+            questions,
+            [...planAsk.conditions.values()],
+            offers,
+            decided,
+            lastDecided,
+            images,
+          );
+        const output = await asking;
         answers = output.answers;
         inputTokens += output.usage?.input_tokens ?? 0;
         lastDecided = { url: decided.url, text: decided.text };
@@ -1104,11 +1165,13 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       }
       const offer = offers.find((candidate) => candidate.action === choice.choice);
       const stepNo = acted + 1;
+      // What is pressed: the decided offer, or the first press of a written-out run.
+      let acting = offer;
       const record: Recorder = (outcome, note, actMs) => {
         pushTrace({
           step: stepNo,
-          action: choice.choice,
-          say: offer ? sayOffer(offer) : SAY.decide,
+          action: acting?.action ?? choice.choice,
+          say: acting ? sayOffer(acting) : SAY.decide,
           rung: 1,
           ms,
           ...(actMs === undefined ? {} : { actMs }),
@@ -1154,6 +1217,64 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         await sleep(1000);
         continue;
       }
+      // The order check (settings.orderCheck). A page action the reversed list does not pick is a near-tie that the
+      // listing order decided (Calculator, live.30: `7` at 0.51 in keypad order, `1` at 0.66 reversed, for "12 times
+      // 7"). It is pressed only when the two picks do the same thing (python.org: submit 0.15 / Go 0.21, both right).
+      let orderNote = '';
+      let nearTie: {
+        reversed: string;
+        same: number;
+        probabilities: Record<string, number>;
+      } | null = null;
+      const reversedAnswers = reversing ? await guard(() => reversing) : null;
+      const reversedPick = reversedAnswers?.[REVERSED_KEY];
+      const reversed = offer.element && reversedPick?.type === 'choice' ? reversedPick : null;
+      if (reversed && reversed.choice !== choice.choice) {
+        const same = await sameEffect(offer, reversed.choice, offers, decided);
+        if (same >= 0.5)
+          orderNote = `order check: ${reversed.choice} with the list reversed, the same effect (${same.toFixed(2)})`;
+        else
+          nearTie = {
+            reversed: reversed.choice,
+            same,
+            probabilities: averaged(choice.probabilities, reversed.probabilities),
+          };
+      }
+      // The written-out run (settings.orderedRun): presses whose order the goal fixes are written by one answer, not
+      // chosen one decision at a time.
+      let run: { first: Offer; steps: PlannedStep[]; probability: number } | null = null;
+      let runNote = '';
+      const runLikely = probability(answers[ORDERED_RUN_KEY]);
+      if (orderedRunAsked && offer.kind === 'click' && offer.element && runLikely >= 0.5) {
+        orderedRuns += 1;
+        const written = await writeOrderedRun(offers, decided, images, runLikely);
+        if ('why' in written) {
+          runNote = `no written run: ${written.why}`;
+          if (written.failed) orderedRunOff = written.failed;
+        } else run = written;
+      }
+      // An ordered entry is not pressed one decision at a time when it cannot be written out: there a pick can be wrong
+      // with both orders agreeing (stand-in, "7 times 12": `2` after `7 ×` at 0.66, and 0.77 with the list reversed).
+      if (runNote && !run) {
+        record('stop', `ordered entry not pressed one decision at a time; ${runNote}`);
+        return finish('low_confidence', 'ordered_run_unwritten', {
+          candidates: topCandidates(choice.probabilities, offers),
+        });
+      }
+      if (nearTie && !run) {
+        tiesInRow += 1;
+        const said = `near-tie: ${choice.choice} ${choice.confidence.toFixed(2)} in screen order, ${nearTie.reversed} with the list reversed, not the same effect (${nearTie.same.toFixed(2)})`;
+        if (tiesInRow < 2) {
+          record('ok', `${said}: re-deciding on a fresh snapshot`);
+          await sleep(500);
+          continue;
+        }
+        record('stop', `${said}, twice`);
+        return finish('low_confidence', 'order_dependent', {
+          candidates: topCandidates(nearTie.probabilities, offers),
+        });
+      }
+      if (run) acting = run.first;
       // The gate. A page action below minConfidence, a model stop (need_value, blocked) below stopMinConfidence, and every
       // `done` that goal_met did not confirm above are re-decided once on a fresh snapshot. ask_owner is the one stop
       // taken at any confidence, above, because it errs toward the person.
@@ -1163,7 +1284,8 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       // `done` is confirmed only when both picks were at least doneConfirmConfidence.
       const modelStop = choice.choice === 'need_value' || choice.choice === 'blocked';
       const gate = modelStop ? settings.stopMinConfidence : settings.minConfidence;
-      const lowConfidence = choice.confidence < gate || choice.choice === 'done';
+      // A written-out run is the answer itself: the gate is for one decided action.
+      const lowConfidence = !run && (choice.confidence < gate || choice.choice === 'done');
       const confirmedByRetry =
         firstPick !== null &&
         !STOP_CHOICES.has(choice.choice) &&
@@ -1212,12 +1334,20 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         record('stop', 'no progress possible');
         return finish('blocked', 'no_progress_possible');
       }
-      const plan = readPlan(answers, offers, planAsk, offer.action, settings.planLength);
-      const planNote =
-        settings.planLength > 1 && !confirmNote
+      const plan = run
+        ? { steps: run.steps, ended: 'written run', doneAfter: 0 }
+        : agreedPlan(
+            readPlan(answers, offers, planAsk, offer.action, settings.planLength),
+            planAsk.conditions,
+            reversedAnswers,
+            offer.action,
+          );
+      const planNote = run
+        ? `written run: ${String(run.steps.length + 1)} presses from one answer (ordered_run ${run.probability.toFixed(2)}; decided ${choice.choice})`
+        : settings.planLength > 1 && !confirmNote
           ? `plan: ${String(plan.steps.length)} more (${plan.ended}; done_after ${plan.doneAfter.toFixed(2)})`
           : undefined;
-      const valued = withValue(offer, answers);
+      const valued = withValue(run ? run.first : offer, answers);
       if ('why' in valued) {
         record('failed', `set without a value: ${valued.why}`);
         history.push(`${offer.action} -> not done (${valued.why})`);
@@ -1229,7 +1359,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         valued.offer,
         decided,
         record,
-        [confirmNote, planNote].filter(Boolean).join('; ') || undefined,
+        [orderNote, runNote, confirmNote, planNote].filter(Boolean).join('; ') || undefined,
       );
       if ('stop' in executed) return executed.stop;
       // done_after speaks of next_action plus the planned actions: it holds for the next look only when all of them ran.
@@ -1512,6 +1642,161 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     return finish('done', undefined, extra);
   }
 
+  /**
+   * The order check's second answer: next_action and the plan's questions, each with the page actions in reverse order
+   * (the model's own choices and `look` stay last), over the element lines in reverse order. Null when it failed: the
+   * decision and its plan then stand as they would without the check.
+   */
+  async function askReversed(
+    questions: Readonly<Record<string, DecideQuestion>>,
+    planKeys: readonly string[],
+    offers: readonly Offer[],
+    page: Snapshot,
+    previous: { url: string; text: string } | null,
+    images: readonly DecideImage[],
+  ): Promise<Readonly<Record<string, DecideAnswer>> | null> {
+    const asked = questions['next_action'];
+    if (asked?.type !== 'choice') return null;
+    const onPage = new Set(
+      offers.flatMap((candidate) => (candidate.element ? [candidate.action] : [])),
+    );
+    const reverse = (question: DecideQuestion): DecideQuestion => {
+      if (question.type !== 'choice') return question;
+      const criteria = Object.entries(question.criteria);
+      return {
+        ...question,
+        criteria: Object.fromEntries([
+          ...criteria.filter(([action]) => onPage.has(action)).reverse(),
+          ...criteria.filter(([action]) => !onPage.has(action)),
+        ]),
+      };
+    };
+    const reversedQuestions: Record<string, DecideQuestion> = { [REVERSED_KEY]: reverse(asked) };
+    for (const key of planKeys) {
+      const question = questions[key];
+      if (question) reversedQuestions[key] = reverse(question);
+    }
+    modelCalls += 1;
+    try {
+      const output = await guard(() =>
+        deps.decider.judge({
+          state: promptOf(input.goal, page, values, history, previous, 'reversed'),
+          ...(images.length ? { images: [...images] } : {}),
+          questions: reversedQuestions,
+        }),
+      );
+      inputTokens += output.usage?.input_tokens ?? 0;
+      return output.answers;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Whether the two order-dependent picks do the same thing (0 when the question failed: then they are a near-tie). */
+  async function sameEffect(
+    first: Offer,
+    other: string,
+    offers: readonly Offer[],
+    page: Snapshot,
+  ): Promise<number> {
+    const second = offers.find((candidate) => candidate.action === other);
+    modelCalls += 1;
+    try {
+      const output = await guard(() =>
+        deps.decider.judge({
+          state: promptOf(input.goal, page, values, history, null),
+          questions: {
+            [SAME_EFFECT_KEY]: {
+              type: 'predicate',
+              instructions: `Two next steps came out on top, depending only on the order the options were listed in: A = ${first.action} (${first.description}) and B = ${other} (${second?.description ?? other}). Would doing A now bring the goal exactly as far as doing B now (two controls for one result, such as a search button and submitting the same search field)? Answer no when they enter, choose, open or change different things.`,
+            },
+          },
+        }),
+      );
+      inputTokens += output.usage?.input_tokens ?? 0;
+      return probability(output.answers[SAME_EFFECT_KEY]);
+    } catch (error) {
+      if (error instanceof Cancelled) throw error;
+      return 0;
+    }
+  }
+
+  /**
+   * The written-out run: one schema answer lists the presses still needed, as offered click actions. Every press must be
+   * offered now and fit in the steps left; the caller replays them like a plan (re-found, guarded, stopped on a change).
+   */
+  async function writeOrderedRun(
+    offers: readonly Offer[],
+    page: Snapshot,
+    images: readonly DecideImage[],
+    likely: number,
+  ): Promise<
+    { first: Offer; steps: PlannedStep[]; probability: number } | { why: string; failed?: string }
+  > {
+    // Each entry names its button: with bare refs the answer mixed refs up (stand-in, gpt-4.1-mini: `click e1`, the
+    // sidebar button, written for the digit 1).
+    const presses = offers
+      .filter((candidate) => candidate.kind === 'click' && candidate.element)
+      // Strict structured outputs refuse a double quote inside an enum literal.
+      .map((offer) => ({
+        offer,
+        entry: `${offer.action} = ${offer.description.replaceAll('"', "'")}`,
+      }));
+    modelCalls += 1;
+    let answer: unknown;
+    try {
+      const output = await guard(() =>
+        deps.decider.extract({
+          question: ORDERED_RUN_QUESTION,
+          schema: {
+            type: 'object',
+            properties: {
+              presses: {
+                type: 'array',
+                items: { type: 'string', enum: presses.map((press) => press.entry) },
+              },
+            },
+            required: ['presses'],
+            additionalProperties: false,
+          },
+          context: promptOf(input.goal, page, values, history, null),
+          ...(images.length ? { images: [...images] } : {}),
+        }),
+      );
+      answer = output.choice;
+    } catch (error) {
+      if (error instanceof Cancelled) throw error;
+      const failed = error instanceof Error ? error.message : String(error);
+      return { why: `the written answer failed (${clip(failed, 120)})`, failed };
+    }
+    const listed =
+      typeof answer === 'object' && answer !== null && 'presses' in answer
+        ? (answer as { presses: unknown }).presses
+        : null;
+    if (!Array.isArray(listed)) return { why: 'the answer has no list of presses' };
+    const chosen = listed.flatMap((name) => {
+      const found = presses.find((press) => press.entry === name || press.offer.action === name);
+      return found?.offer.element ? [{ offer: found.offer, element: found.offer.element }] : [];
+    });
+    if (chosen.length !== listed.length)
+      return { why: 'the answer names a press that is not offered' };
+    const [first, ...rest] = chosen;
+    if (!first) return { why: 'the answer wrote no presses' };
+    const left = settings.maxSteps - acted;
+    if (chosen.length > left)
+      return { why: `${String(chosen.length)} presses, more than the ${String(left)} steps left` };
+    return {
+      first: first.offer,
+      steps: rest.map(({ offer, element }) => ({
+        action: offer.action,
+        kind: offer.kind,
+        element,
+        confidence: likely,
+      })),
+      probability: likely,
+    };
+  }
+
   async function extractNow(text: string): ReturnType<Decider['extract']> {
     const images: DecideImage[] = [];
     if (vision) {
@@ -1628,6 +1913,7 @@ export function promptOf(
   values: Readonly<Record<string, string>>,
   history: readonly string[],
   previous?: { readonly url: string; readonly text: string } | null,
+  order: 'screen' | 'reversed' = 'screen',
 ): string {
   const head = maskValues(
     `Goal: ${maskGoal(goal, values)}\nPage: ${snapshot.url} (${snapshot.title || 'no title'})\n` +
@@ -1649,7 +1935,7 @@ export function promptOf(
   const pageText = changed
     ? `Page text: the same page as the last decision. Its first lines (data):\n${maskValues(clip(snapshot.text, DIFF_HEAD), values)}\nWhat changed since the last decision, + new lines, - lines gone (data):\n${maskValues(changed, values)}\n`
     : `Page text (data):\n${maskValues(clip(snapshot.text, PROMPT_TEXT), values)}\n`;
-  let out = `${head}${typing}${pageText}Elements (data):\n`;
+  const out = `${head}${typing}${pageText}Elements (data):\n`;
   // A field that now holds a supplied value says which one, by name: the model never sees the values, so without
   // this it cannot tell its own typing landed (live python.org run: "asyncio" in the box, then "need_value").
   const holds = (element: Snapshot['elements'][number]): string => {
@@ -1657,11 +1943,54 @@ export function promptOf(
     const name = names.find((key) => values[key] === element.value);
     return name ? ` (holds the value ${name})` : '';
   };
+  const lines: string[] = [];
+  let length = out.length;
   for (const element of snapshot.elements) {
     const extra = listensFor(element);
     const line = `[${element.ref}] ${element.role || element.tag} "${maskValues(clip(element.label, 80), values)}"${holds(element)}${extra ? ` (${extra})` : ''}${element.offscreen ? ' (offscreen)' : ''}\n`;
-    if (out.length + line.length > PROMPT_MAX) break;
-    out += line;
+    if (length + line.length > PROMPT_MAX) break;
+    length += line.length;
+    lines.push(line);
   }
+  // reversed (the order check): the same lines, last first, so both orders hold exactly the same elements.
+  return out + (order === 'reversed' ? lines.reverse() : lines).join('');
+}
+
+/**
+ * The plan's steps the reversed list agrees on (settings.orderCheck): it ends at the first step whose conditional
+ * question the reversed answers answer with another action. A step whose reversed answer is missing is kept.
+ */
+function agreedPlan(
+  plan: PlanRead,
+  conditions: ReadonlyMap<string, string>,
+  reversed: Readonly<Record<string, DecideAnswer>> | null,
+  first: string,
+): PlanRead {
+  if (!reversed) return plan;
+  const kept: PlannedStep[] = [];
+  let current = first;
+  for (const step of plan.steps) {
+    const key = conditions.get(current);
+    const other = key ? reversed[key] : undefined;
+    if (other?.type === 'choice' && other.choice !== step.action)
+      return {
+        ...plan,
+        steps: kept,
+        ended: `order check: ${step.action} after ${current}, ${other.choice} with the list reversed`,
+      };
+    kept.push(step);
+    current = step.action;
+  }
+  return plan;
+}
+
+/** Two answers' probabilities, averaged per action (an action one answer left out counts 0 there). */
+function averaged(
+  first: Readonly<Record<string, number>>,
+  second: Readonly<Record<string, number>>,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const key of new Set([...Object.keys(first), ...Object.keys(second)]))
+    out[key] = ((first[key] ?? 0) + (second[key] ?? 0)) / 2;
   return out;
 }

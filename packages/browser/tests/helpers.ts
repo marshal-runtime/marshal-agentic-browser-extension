@@ -94,12 +94,45 @@ export interface Turn {
   readonly doneAfter?: number;
   /** value_1, value_2, ...: `[line key or 'none', confidence]`. */
   readonly values?: readonly (readonly [string, number])[];
+  /** The pick with the list reversed (the order check); unset: the same as `choice`. */
+  readonly reversed?: string;
+  /** same_effect, asked when `reversed` differs from `choice` (default 0.1). */
+  readonly sameEffect?: number;
+  /** ordered_run, when the decision asks it (default 0.02). */
+  readonly orderedRun?: number;
+  /** The plan chain as the reversed list answers it (like `plan`); unset: the reversed call answers no plan question. */
+  readonly reversedPlan?: readonly (readonly [string, number])[];
+}
+
+/** The conditional plan answers for a chain starting after `first` (every other conditional question answers `look`). */
+function chainAnswers(
+  questions: DecideMultiInput['questions'],
+  first: string,
+  chain: readonly (readonly [string, number])[],
+): Record<string, DecideAnswer> {
+  const links = new Map<string, readonly [string, number]>();
+  let previous = first;
+  for (const link of chain) {
+    if (!links.has(previous)) links.set(previous, link);
+    previous = link[0];
+  }
+  const out: Record<string, DecideAnswer> = {};
+  for (const [key, question] of Object.entries(questions)) {
+    if (!key.startsWith('after_')) continue;
+    const condition =
+      /ends with: (.+?)(?: \(|, and it did)/.exec(question.instructions ?? '')?.[1] ?? '';
+    const [choice, confidence] = links.get(condition) ?? ['look', 0.9];
+    out[key] = { type: 'choice', choice, confidence, probabilities: { [choice]: confidence } };
+  }
+  return out;
 }
 
 /** A scripted decide service: each judge() answers the next turn (the last one repeats) and records its input. */
 export class FakeDecider implements Decider {
   readonly judged: DecideMultiInput[] = [];
   readonly extracted: DecideSchemaInput[] = [];
+  /** The order check's calls (the reversed next_action and same_effect), answered from the turn just served. */
+  readonly checked: DecideMultiInput[] = [];
   /** Goal triage calls (only `start_page_answers`), answered by `startPage` and kept out of `judged`. */
   readonly triaged: DecideMultiInput[] = [];
   /** Set to make extract() wait until released (a slow extract beside a decision). */
@@ -119,6 +152,35 @@ export class FakeDecider implements Decider {
         success: true as const,
         answers: {
           start_page_answers: { type: 'predicate', probability: this.startPage ? 0.9 : 0.1 },
+        },
+      });
+    }
+    // The order check's calls: the reversed next_action (with the plan's questions) and same_effect.
+    if ('next_action_reversed' in input.questions || 'same_effect' in input.questions) {
+      this.checked.push(input);
+      if (this.failWith) return Promise.reject(this.failWith);
+      const served = this.turns[
+        Math.max(0, Math.min(this.index - 1, this.turns.length - 1))
+      ] as Turn;
+      if ('same_effect' in input.questions)
+        return Promise.resolve({
+          success: true as const,
+          answers: { same_effect: { type: 'predicate', probability: served.sameEffect ?? 0.1 } },
+        });
+      const choice = served.reversed ?? served.choice;
+      const confidence = served.confidence ?? 0.9;
+      return Promise.resolve({
+        success: true as const,
+        answers: {
+          ...(served.reversedPlan
+            ? chainAnswers(input.questions, choice, served.reversedPlan)
+            : {}),
+          next_action_reversed: {
+            type: 'choice',
+            choice,
+            confidence,
+            probabilities: { [choice]: confidence },
+          },
         },
       });
     }
@@ -171,6 +233,14 @@ export class FakeDecider implements Decider {
               probabilities: turn.probabilities ?? { [turn.choice]: turn.confidence ?? 0.9 },
             } as DecideAnswer,
           }),
+      ...('ordered_run' in input.questions
+        ? {
+            ordered_run: {
+              type: 'predicate',
+              probability: turn.orderedRun ?? 0.02,
+            } as DecideAnswer,
+          }
+        : {}),
       goal_met: { type: 'predicate', probability: turn.goalMet ?? 0.05 },
       needs_owner: { type: 'predicate', probability: turn.needsOwner ?? 0.02 },
       page_ready: { type: 'predicate', probability: turn.pageReady ?? 0.97 },

@@ -280,8 +280,8 @@ describe("setup: how to connect the person's Chrome", () => {
     expect(setup.chromeExtension).toMatchObject({
       repository: 'https://github.com/zyg-edge/marley-browser-extension',
       install: 'developer (Load unpacked)',
-      version: '0.5.1',
-      commit: '21c1e1575fe85bfec8bb22bb501214de692e733a',
+      version: '0.5.2',
+      commit: '6fc42b1651fe3ccfabe4b4c8772e178229899029',
     });
     expect(setup.otherInstalls).toMatch(/Chrome Web Store/);
     expect(setup.otherInstalls).toMatch(/never to Marshal/);
