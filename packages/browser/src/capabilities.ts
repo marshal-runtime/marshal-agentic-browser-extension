@@ -17,7 +17,7 @@ import type {
   InvocationContext,
   RuntimeExecuteFn,
 } from './contracts.js';
-import { DecideError, type Decider } from './engine/decider.js';
+import { DecideError, hedgeStats, type Decider } from './engine/decider.js';
 import { describeElement } from './engine/offers.js';
 import { LiveTools, type Kind as LiveKind, type LiveTaskInput } from './live/live.js';
 import { markTextScript, type MarkTextResult } from './page/mark-text.js';
@@ -417,7 +417,7 @@ export class BrowserService {
         user,
         await this.apps.readiness(),
       ],
-      decide,
+      decide: { ...decide, hedge: hedgeStats() },
       recorder: await this.lifecycle.recorderStatus(),
       hands: this.hands.status(),
       openSessions: [
