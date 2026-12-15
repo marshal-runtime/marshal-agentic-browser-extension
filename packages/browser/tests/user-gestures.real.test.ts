@@ -4,8 +4,8 @@
  * the same pages the Dexter gesture bench uses). Each page reports its own pass or fail (POST /report); the seconds per
  * step are printed and, with MB_PROOF_DIR, written to user-gestures.jsonl with the grid and held-pointer pictures.
  *
- *   - MB_GESTURE_EXTENSION_DIR: an extension build with the gesture verbs (marley-browser-extension's chrome-extension
- *     folder at the gesture branch, until vendor/ is re-pinned). Without it the gesture block is skipped.
+ *   - MB_GESTURE_EXTENSION_DIR: an extension build with the gesture verbs (a marley-browser-extension chrome-extension
+ *     folder). Without it the carried build (dist/chrome-extension, vendored from main) is used when it has gestures.js.
  *   - dist/chrome-extension (the carried build): when its hello lists no gesture verbs, the "older extension" block
  *     checks that every gesture is unsupported_on_backend with nothing sent.
  *
@@ -37,7 +37,9 @@ type ThrowawayChrome = Awaited<ReturnType<typeof launchThrowawayChrome>>;
 const CHROME = chromeForTesting();
 const CARRIED = fileURLToPath(new URL('../dist/chrome-extension', import.meta.url));
 const FIXTURES = fileURLToPath(new URL('./fixtures/gestures', import.meta.url));
-const GESTURE_BUILD = process.env['MB_GESTURE_EXTENSION_DIR'];
+const GESTURE_BUILD =
+  process.env['MB_GESTURE_EXTENSION_DIR'] ??
+  (existsSync(path.join(CARRIED, 'gestures.js')) ? CARRIED : undefined);
 const PROOF_DIR = process.env['MB_PROOF_DIR'];
 const RUN = `g${String(Date.now())}`;
 const hasChrome = Boolean(CHROME);
@@ -276,6 +278,53 @@ describe.skipIf(!hasChrome || !GESTURE_BUILD)(
       record('dnd-hold', run, report, performance.now() - began);
       await tab.close();
       expect(report).toMatchObject({ ok: true });
+    }, 60_000);
+
+    // An HTML drag (draggable="true", dragstart/dragover/drop): Chrome's own drag, intercepted and played as drag events.
+    // The page also reports what it saw of its visibility (whileDrawing keeps the background tab drawing during the drag).
+    const htmlDrag = async (task: string, hold: boolean): Promise<void> => {
+      const began = performance.now();
+      const run = `${RUN}-${task}`;
+      const tab = await open('dnd-html', run);
+      const page = await step(task, 'snapshot', () => tab.snapshot());
+      const lamp = byLabel(page.elements, 'Lamp');
+      const candle = byLabel(page.elements, 'Candle');
+      const rug = byLabel(page.elements, 'Rug');
+      expect(candle?.gestures).toContain('drag');
+      const [lx, , lw] = lamp?.box ?? [0, 0, 0, 0];
+      const [rx, ry, , rh] = rug?.box ?? [0, 0, 0, 0];
+      const done = { x: lx + 2 * (rx - lx) + lw / 2, y: ry + rh / 2 };
+      if (hold) {
+        const doing = { x: rx + lw / 2, y: ry + rh * 3 };
+        expect(
+          await step(task, 'drag hold', () =>
+            tab.act({ kind: 'drag', ref: String(candle?.ref), to: doing, hold: true }),
+          ),
+        ).toMatchObject({ ok: true });
+        expect(
+          await step(task, 'drag_move release', () =>
+            tab.act({ kind: 'drag_move', x: done.x, y: done.y, release: true }),
+          ),
+        ).toMatchObject({ ok: true });
+      } else {
+        expect(
+          await step(task, 'drag', () =>
+            tab.act({ kind: 'drag', ref: String(candle?.ref), to: done }),
+          ),
+        ).toMatchObject({ ok: true });
+      }
+      const report = await reported(fixtures.reports, 'dnd-html', run);
+      record(task, run, report, performance.now() - began);
+      await tab.close();
+      expect(report).toMatchObject({ ok: true });
+    };
+
+    it('dnd-html: an HTML drag (draggable, dragstart/drop) moves Candle into Done', async () => {
+      await htmlDrag('dnd-html', false);
+    }, 60_000);
+
+    it('dnd-html with hold: the intercepted drag is held, moved on and dropped in Done', async () => {
+      await htmlDrag('dnd-html-hold', true);
     }, 60_000);
 
     it('a held drag left behind is cancelled by release(): nothing dropped, the tab acts again', async () => {
