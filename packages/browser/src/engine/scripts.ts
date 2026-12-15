@@ -13,6 +13,7 @@ import fs from 'fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Offer, OfferKind } from './offers.js';
+import { sayOffer } from './say.js';
 import type { Snapshot, SnapshotElement } from '../target.js';
 
 export const SCRIPTS_DIR = path.join(os.homedir(), '.marshal', 'browser', 'scripts');
@@ -74,6 +75,43 @@ function pathOf(href: string | undefined): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * What a script does, step by step, in the activity wording (say.ts sayOffer) plus what the wording leaves out: the
+ * value name a step types, the option it chose, the number it set. The pick reads this, not only the saved goal: a
+ * replay ends done without a goal decision, so a script for "the Medium size" must not be taken for "the Large size".
+ */
+export function scriptSteps(script: Pick<SiteScript, 'steps'>): string {
+  return script.steps
+    .map((step, index) => {
+      const element: SnapshotElement | undefined = step.element
+        ? {
+            ref: '',
+            node: '',
+            role: step.element.role,
+            label: step.element.name,
+            tag: step.element.tag,
+            type: step.element.type,
+            kind: 'click',
+            box: [0, 0, 0, 0],
+          }
+        : undefined;
+      const offer: Offer = {
+        action: '',
+        kind: step.kind,
+        description: '',
+        ...(element ? { element } : {}),
+        ...(step.value !== undefined ? { value: step.value } : {}),
+      };
+      const extra = [
+        step.valueName !== undefined ? `the value "${step.valueName}"` : '',
+        step.optionValue !== undefined ? `option "${step.optionValue}"` : '',
+        step.element?.role ? `a ${step.element.role}` : '',
+      ].filter(Boolean);
+      return `${String(index + 1)}. ${sayOffer(offer)}${extra.length ? ` (${extra.join(', ')})` : ''}`;
+    })
+    .join('\n');
 }
 
 /** A start address as scripts compare it: origin and path, no query or fragment. */

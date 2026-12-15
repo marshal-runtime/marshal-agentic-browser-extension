@@ -8,6 +8,7 @@ import {
   findStep,
   newLines,
   pruneSteps,
+  scriptSteps,
   ScriptStore,
   startOf,
   type ScriptStep,
@@ -280,18 +281,162 @@ describe('site scripts: the pick', () => {
     expect(scripts.forStart('https://shop.test/checkout')).toHaveLength(1);
   });
 
-  it('a pick below 0.5 is not used: the decision in hand goes on', async () => {
+  it("the pick reads each script's steps in plain words, with value names, options and numbers", async () => {
+    const steps = scriptSteps({
+      steps: [
+        {
+          kind: 'type',
+          valueName: 'name',
+          element: { role: 'textbox', name: 'customer name', tag: 'input', type: 'text' },
+          expect: { path: '', shows: [] },
+        },
+        {
+          kind: 'click',
+          element: { role: 'radio', name: 'medium', tag: 'input', type: 'radio' },
+          expect: { path: '', shows: [] },
+        },
+        {
+          kind: 'select',
+          optionValue: 'Express',
+          element: { role: 'combobox', name: 'delivery', tag: 'select', type: '' },
+          expect: { path: '', shows: [] },
+        },
+        {
+          kind: 'set',
+          value: 40,
+          element: { role: 'slider', name: 'tip', tag: 'input', type: 'range' },
+          expect: { path: '', shows: [] },
+        },
+      ],
+    });
+    expect(steps).toContain('the value "name"');
+    expect(steps).toContain('medium');
+    expect(steps).toContain('option "Express"');
+    expect(steps).toContain('40');
+    expect(steps.split('\n')).toHaveLength(4);
+
+    const scripts = store();
+    await recordOne(scripts);
+    const url = `${START}?run=7`;
+    const decider = new PickingDecider(new FakeDecider(decided), null);
+    await run(new FakeTarget([blank(url), typed(url), placed(url)]), decider, scripts, url);
+    const criteria = JSON.stringify(decider.picks[0]?.questions);
+    expect(criteria).toContain('customer name');
+    expect(criteria).toContain('place order');
+    expect(criteria).not.toContain(VALUE);
+  });
+
+  it('a pick below 0.75 is not used: the decision in hand goes on', async () => {
     const scripts = store();
     const recorded = await recordOne(scripts);
     const url = `${START}?run=6`;
     const target = new FakeTarget([blank(url), typed(url), placed(url)]);
     const decider = new PickingDecider(new FakeDecider(decided), {
       choice: recorded.name,
-      confidence: 0.4,
+      confidence: 0.7,
     });
     const result = await run(target, decider, scripts, url);
     expect(decider.picks).toHaveLength(1);
     expect(result.trace.some((step) => step.note?.startsWith('script '))).toBe(false);
     expect(decider.inner.judged).toHaveLength(3);
+  });
+});
+
+describe('site scripts: a replay that ends done', () => {
+  const goal = `Fill the customer name with "${VALUE}" and place the order.`;
+  const flat = { type: 'object', properties: { status: { type: 'string' } } };
+  async function replayWith(
+    turns: Turn[],
+    want: NonNullable<Parameters<typeof runTask>[1]['want']>,
+    extractAnswer?: unknown,
+  ): Promise<{ result: Awaited<ReturnType<typeof runTask>>; decider: PickingDecider }> {
+    const scripts = store();
+    const recorded = await recordOne(scripts);
+    const url = `${START}?run=8`;
+    const target = new FakeTarget([blank(url), typed(url), placed(url)]);
+    const decider = new PickingDecider(new FakeDecider(turns, undefined, extractAnswer), {
+      choice: recorded.name,
+      confidence: 0.9,
+    });
+    const result = await runTask(
+      { target, decider, saveShot, sleep: noSleep, scripts },
+      { goal, startUrl: url, values: { name: VALUE }, want },
+    );
+    expect(result.status).toBe('done');
+    return { result, decider };
+  }
+
+  it('with flat want.data it ends on one decision that reads the values as a decided run does, and returns want.text', async () => {
+    const { result, decider } = await replayWith(
+      [
+        { choice: 'type e1 name' },
+        { choice: 'done', goalMet: 0.95, values: [['Order placed', 0.9]] },
+      ],
+      { text: true, data: flat },
+    );
+    expect(result.script).toMatchObject({ use: 'replayed', steps: 2 });
+    expect(result.text).toContain('Order placed');
+    expect(result.data).toEqual({ status: 'Order placed' });
+    expect(decider.inner.extracted).toHaveLength(0);
+    // The decision beside the pick (dropped), then the ordinary one that confirms the replay and points at the value.
+    expect(decider.inner.judged).toHaveLength(2);
+    expect(Object.keys(decider.inner.judged[1]?.questions ?? {})).toEqual(
+      expect.arrayContaining(['next_action', 'goal_met', 'value_1']),
+    );
+  });
+
+  it('want.text alone and a schema the pointers cannot read end with no decision, as a decided run ends', async () => {
+    const { result, decider } = await replayWith(
+      [{ choice: 'type e1 name' }],
+      {
+        text: true,
+        data: {
+          type: 'object',
+          properties: { items: { type: 'array', items: { type: 'string' } } },
+        },
+      },
+      { items: ['Order placed'] },
+    );
+    expect(result.script).toMatchObject({ use: 'replayed' });
+    expect(result.text).toContain('Order placed');
+    expect(result.data).toEqual({ items: ['Order placed'] });
+    expect(decider.inner.extracted).toHaveLength(1);
+    expect(decider.inner.judged).toHaveLength(1);
+  });
+
+  it('a confirming decision that acts again makes the run a repair, saved over the script', async () => {
+    const { result } = await replayWith(
+      [
+        { choice: 'type e1 name' },
+        { choice: 'click e2' },
+        { choice: 'done', goalMet: 0.95, values: [['Order placed', 0.9]] },
+      ],
+      { data: flat },
+    );
+    expect(result.script).toMatchObject({
+      use: 'repaired',
+      miss: 'the decision after the replay acted again',
+    });
+  });
+});
+
+describe('site scripts: no caller value in a stored or listed goal', () => {
+  it('a goal that carries a value, quoted or not, is kept and named without it', async () => {
+    const scripts = store();
+    const url = `${START}?run=9`;
+    const target = new FakeTarget([blank(url), typed(url), placed(url)]);
+    await run(
+      target,
+      new PickingDecider(new FakeDecider(decided), null),
+      scripts,
+      url,
+      `Type ${VALUE} as the customer name and place the order.`,
+    );
+    const [script] = scripts.forStart(START);
+    expect(script?.goal).not.toContain(VALUE);
+    expect(script?.goal).toContain('the value "name"');
+    expect(script?.name.toLowerCase()).not.toContain('eval');
+    expect(script?.name.toLowerCase()).not.toContain('tester');
+    expect(JSON.stringify(scripts.forSite('shop.test'))).not.toContain(VALUE);
   });
 });
