@@ -394,7 +394,7 @@ describe('M6: temporary profiles do not outlive their host', () => {
 
 describe('M1: caller values are masked in what the model reads', () => {
   const values = { query: 'asyncio tasks', email: 'person@example.org', pin: '42' };
-  it('page text, labels and the goal show ⟨value name⟩; extracted data gets the value back', async () => {
+  it('page text and labels show ⟨value name⟩, the goal names the value; extracted data gets the value back', async () => {
     const target = new FakeTarget([
       page(
         HOME,
@@ -423,6 +423,8 @@ describe('M1: caller values are masked in what the model reads', () => {
     expect(sent).not.toContain('person@example.org');
     expect(sent).toContain('⟨value query⟩');
     expect(sent).toContain('⟨value email⟩');
+    // A value written into the goal reads as the words a goal uses to name it (engine/offers.ts maskGoal).
+    expect(decider.judged[0]?.state).toContain('Goal: search for the value "query"');
     expect(result.data).toEqual({ heading: 'Results for asyncio tasks' });
   });
 
