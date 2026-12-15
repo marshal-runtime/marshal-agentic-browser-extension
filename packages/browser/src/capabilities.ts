@@ -22,6 +22,8 @@ import { describeElement } from './engine/offers.js';
 import { LiveTools, type Kind as LiveKind, type LiveTaskInput } from './live/live.js';
 import { markTextScript, type MarkTextResult } from './page/mark-text.js';
 import { runTask, type EngineSettings, type TaskInput } from './engine/task.js';
+import { ScriptStore } from './engine/scripts.js';
+import { siteOf } from './engine/guards.js';
 import { speedSettings, type SpeedConfiguration } from './engine/speed-settings.js';
 import { DESCRIPTORS } from './descriptors.js';
 import { defaultArtifactRoot, Lifecycle } from './lifecycle.js';
@@ -98,6 +100,8 @@ export class BrowserService {
   private readonly live: LiveTools;
   /** The mouse model (src/hands): browser.task's `pointer` action and browser.session.act {kind: pointer}. */
   private readonly hands: DexterHands;
+  /** Site scripts saved by tasks that ended done (~/.marshal/browser/scripts), replayed before deciding. */
+  private readonly scripts = new ScriptStore();
 
   constructor(
     private readonly deciderFor: (context?: InvocationContext) => Decider,
@@ -391,8 +395,9 @@ export class BrowserService {
 
   /** Saved site scripts for a page's site (Phase 4, engine/scripts.ts). */
   private scriptsFor(url: string): readonly { readonly name: string; readonly goal: string }[] {
-    void url;
-    return [];
+    const site = siteOf(url);
+    if (!site) return [];
+    return this.scripts.forSite(site).map((script) => ({ name: script.name, goal: script.goal }));
   }
 
   async status(decider: Decider, bridge?: BridgeClient): Promise<Record<string, unknown>> {
@@ -585,9 +590,21 @@ export class BrowserService {
     decider: Decider,
     bridge?: BridgeClient,
   ): Promise<Record<string, unknown>> {
-    const goal = args['goal'];
+    const scriptName =
+      typeof args['script'] === 'string' && args['script'] ? args['script'] : undefined;
+    // A script named without a goal runs for the goal it was saved for.
+    const goal =
+      typeof args['goal'] === 'string' && args['goal'].trim().length >= 3
+        ? args['goal']
+        : scriptName
+          ? this.scripts.find(scriptName)?.goal
+          : undefined;
     if (typeof goal !== 'string' || goal.trim().length < 3)
-      throw new Error('BROWSER_BAD_INPUT: goal is required');
+      throw new Error(
+        scriptName
+          ? `BROWSER_BAD_INPUT: no saved script named "${scriptName}"`
+          : 'BROWSER_BAD_INPUT: goal is required',
+      );
     const on = typeof args['on'] === 'string' ? args['on'] : 'auto';
     if (on !== 'auto' && on !== 'managed' && on !== 'user') {
       return {
@@ -752,6 +769,7 @@ export class BrowserService {
               }
             : {}),
           saveShot: (shot, label) => this.save(shot, taskId, label),
+          ...(args['scripts'] === false ? {} : { scripts: this.scripts }),
           keepStepShots: this.configuration.keepStepShots === true,
           settings,
           signal,
@@ -776,6 +794,9 @@ export class BrowserService {
             : {}),
           vision,
           ...(startPageAnswers ? { startPageAnswers } : {}),
+          ...(typeof args['script'] === 'string' && args['script']
+            ? { script: args['script'] }
+            : {}),
         },
       );
       const artifacts = [...result.artifacts];

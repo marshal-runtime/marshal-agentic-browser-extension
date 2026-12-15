@@ -327,7 +327,20 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
       'Gives a goal ("open X and get me Y") to a code loop: each step one marshal.models.decide call with a marked screenshot picks the action, code guards stop on off-site, sign-in-grant or payment links. Returns status done | needs_input | needs_owner | blocked | low_confidence | budget | decisions_unavailable | cancelled, the data/text/screenshot asked for in want, and a per-step trace.',
     inputSchema: object(
       {
-        goal: { type: 'string' },
+        goal: {
+          type: 'string',
+          description:
+            'What to do. May be left out when script names a saved site script: it runs for its saved goal.',
+        },
+        script: {
+          type: 'string',
+          description:
+            "Replay this saved site script (its name from browser.live.tool or a task result) before deciding; a step that no longer matches is decided and the script repaired. Without it, one decision picks one of the site's scripts for the goal, or none.",
+        },
+        scripts: {
+          type: 'boolean',
+          description: 'false: neither replay nor save site scripts for this run.',
+        },
         startUrl: { type: 'string' },
         on: {
           enum: ['auto', 'managed', 'user', 'app'],
@@ -381,11 +394,16 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
           description: 'Attach the marked screenshot to each decision (default true).',
         },
       },
-      ['goal'],
+      [],
     ),
     outputSchema: object({
       ...OK_ERROR,
       taskId: { type: 'string' },
+      script: {
+        type: 'object',
+        description:
+          'The site script this run used or saved: {name, use: replayed | repaired | saved, steps, miss?}. Saved scripts hold the steps and value names, never the values.',
+      },
       backend: { type: 'string' },
       userBrowser: { type: 'object' },
       setup: {
