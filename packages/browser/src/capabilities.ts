@@ -922,6 +922,45 @@ export function parseAction(value: unknown): TargetAction {
     case 'hover':
       if (!ref) break;
       return { kind: 'hover', ref };
+    case 'double_click':
+    case 'right_click':
+      if (!ref) break;
+      return { kind: action['kind'], ref };
+    case 'click_at': {
+      const x = Number(action['x']);
+      const y = Number(action['y']);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) break;
+      return { kind: 'click_at', x, y };
+    }
+    case 'drag': {
+      const to = action['to'];
+      if (!ref || typeof to !== 'object' || to === null) break;
+      const toRecord = to as Record<string, unknown>;
+      const hold = action['hold'] === true ? { hold: true } : {};
+      if (typeof toRecord['ref'] === 'string' && toRecord['ref'])
+        return { kind: 'drag', ref, to: { ref: toRecord['ref'] }, ...hold };
+      const x = Number(toRecord['x']);
+      const y = Number(toRecord['y']);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) break;
+      return { kind: 'drag', ref, to: { x, y }, ...hold };
+    }
+    case 'drag_move': {
+      const x = Number(action['x']);
+      const y = Number(action['y']);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) break;
+      return { kind: 'drag_move', x, y, ...(action['release'] === true ? { release: true } : {}) };
+    }
+    case 'set_value': {
+      const raw = action['value'];
+      const value =
+        typeof raw === 'number'
+          ? raw
+          : typeof raw === 'string' && raw.trim()
+            ? Number(raw)
+            : Number.NaN;
+      if (!ref || !Number.isFinite(value)) break;
+      return { kind: 'set_value', ref, value };
+    }
     case 'press': {
       const key = action['key'];
       if (typeof key !== 'string' || !(PRESS_KEYS as readonly string[]).includes(key)) break;

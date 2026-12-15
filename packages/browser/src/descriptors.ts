@@ -190,7 +190,7 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
     version: '0.1.0',
     title: 'Do one action',
     description:
-      'One action in a session, with refs from the latest browser.session.snapshot: {kind: click|submit|hover, ref} | {kind: type, ref, text} | {kind: select, ref, value} | {kind: scroll, direction} | {kind: navigate, url} | {kind: back|forward|reload} | {kind: wait, ms} | {kind: press, key, modifiers} (named keys only; text goes through type) | {kind: upload, ref?, paths} (absolute file paths; ref: the button that opens the file chooser, or none for the page\'s only file input) | {kind: pointer, instruction, end?} (managed Chrome: the Dexter-1 mouse model plays one short instruction such as \'Drag the card "Candle" to the "Done" column\' with real mouse events in the tab: drag, hover, right-click, double-click, canvas; end release|status, default status). A kind the backend cannot do returns status unsupported_on_backend. An action that opens a JavaScript dialog returns it in dialog: answer it with browser.session.dialog.',
+      'One action in a session, with refs from the latest browser.session.snapshot: {kind: click|submit|hover, ref} | {kind: type, ref, text} | {kind: select, ref, value} | {kind: scroll, direction} | {kind: navigate, url} | {kind: back|forward|reload} | {kind: wait, ms} | {kind: press, key, modifiers} (named keys only; text goes through type) | {kind: upload, ref?, paths} (absolute file paths; ref: the button that opens the file chooser, or none for the page\'s only file input) | {kind: pointer, instruction, end?} (managed Chrome: the Dexter-1 mouse model plays one short instruction such as \'Drag the card "Candle" to the "Done" column\' with real mouse events in the tab: drag, hover, right-click, double-click, canvas; end release|status, default status). Mouse gestures by code, managed Chrome only: {kind: double_click|right_click, ref} | {kind: click_at, x, y} (viewport CSS pixels) | {kind: drag, ref, to: {ref} or {x, y}, hold?} (hold keeps the button down) | {kind: drag_move, x, y, release?} (moves a held drag) | {kind: set_value, ref, value} (a range input or role=slider, by its keys). A snapshot element\'s gestures lists what the page listens for on it. A kind the backend cannot do returns status unsupported_on_backend. An action that opens a JavaScript dialog returns it in dialog: answer it with browser.session.dialog.',
     inputSchema: object(
       {
         sessionId: SESSION_ID,
@@ -212,13 +212,24 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
                 'press',
                 'upload',
                 'pointer',
+                'double_click',
+                'right_click',
+                'click_at',
+                'drag',
+                'drag_move',
+                'set_value',
               ],
             },
+            x: { type: 'number' },
+            y: { type: 'number' },
+            to: { type: 'object' },
+            hold: { type: 'boolean' },
+            release: { type: 'boolean' },
             ref: { type: 'string' },
             instruction: { type: 'string' },
             end: { enum: ['release', 'status'] },
             text: { type: 'string' },
-            value: { type: 'string' },
+            value: { type: ['string', 'number'] },
             url: { type: 'string' },
             direction: { enum: ['down', 'up'] },
             ms: { type: 'number' },
@@ -652,7 +663,7 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
     version: '0.2.0',
     title: 'Run a Live page tool',
     description:
-      'Runs one tool from browser.live.tools (look, click, type, press, scroll, go_to, back, select_text, copy, history, pointer: a mouse gesture by the Dexter model in managed Chrome) on a session and answers with ok and the page as it now stands.',
+      'Runs one tool from browser.live.tools (look, click, type, press, scroll, go_to, back, select_text, copy, history; in managed Chrome also the mouse gestures by code double_click, right_click, hover, drag, set_value and click_at, and pointer: a slow mouse gesture by the Dexter model) on a session and answers with ok and the page as it now stands.',
     inputSchema: object({
       sessionId: { type: 'string' },
       kind: { enum: ['browser', 'app'] },

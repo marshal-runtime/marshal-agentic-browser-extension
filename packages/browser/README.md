@@ -159,6 +159,31 @@ Fewer and overlapping calls (`src/engine/plan.ts`, `values.ts`, `speculate.ts`, 
 - `stats.modelCalls` counts every model request of the task, the unused ones included; `stats.plannedActions` the
   actions taken from a plan.
 
+## Mouse gestures by code
+
+The managed backend does mouse gestures with CDP mouse and key events (never the person's cursor), each settled like a
+click: `double_click`, `right_click`, `hover`, `click_at` (a viewport point), `drag` (to an element or a point;
+`hold` keeps the button down, `drag_move` moves or releases it; an HTML drag is intercepted with
+`Input.setInterceptDrags` and finished with drag events) and `set_value` (a range input or role=slider, by its arrow
+keys, a far range value first clicked near its spot). The user and app backends answer `unsupported_on_backend` for now.
+
+The page reader lists what a page answers to even without a role: before each snapshot the tab reads every listener in
+the document with one `DOMDebugger.getEventListeners` call (1-6 ms on the fixtures) and hands the snapshot script the
+listening elements. An element with a click, double-click, right-click, hover or drag listener, an on\* handler,
+`draggable="true"` or a pointer/grab cursor of its own is listed as `generic` (or `canvas`, `img`...) with
+`gestures`; a click-only wrapper around a real control is left out and at most 80 are listed. Rows scrolled out of a
+list or clipped by a box count as offscreen.
+
+`browser.task` offers a gesture only where the page gives that reason (`double_click eN` for a dblclick listener,
+`right_click` for contextmenu, `hover` for mouseenter/over, `drag` for pointer/mouse down or dragstart, `set` for a
+slider, `click_at` for a canvas, picture or drawing with a click listener), so a page with no such listener gets the
+offers it always had. A slider's value is a conditional choice question in the same request (`value_eN`, engine/gestures.ts).
+Where a drag drops and where inside a drawing to click are found by looking (engine/point.ts): a labelled grid over the
+region, a coarse and a fine cell pick (two short decide calls); a drag then looks again with the button held and moves
+by a far, plain or little step until the page shows it where the goal wants, then lets go. `browser.live.tools` has the
+same gestures as tools (`double_click`, `right_click`, `hover`, `drag`, `set_value`, `click_at`; points in 0-1000 of
+the visible page).
+
 ## The pointer: Dexter-1 as fallback hands
 
 Some steps have no element to act on: a drag, a hover menu, a right-click, a double-click, a canvas, a control with

@@ -2,7 +2,7 @@
  * Turns the snapshot script's action rows (one per possible action, several per element) into one `SnapshotElement` per
  * element with a short `eN` ref. Pure, so every backend that runs SNAPSHOT_SCRIPT shares it and tests need no browser.
  */
-import type { Snapshot, SnapshotElement } from '../target.js';
+import type { Gesture, Snapshot, SnapshotElement } from '../target.js';
 
 /** One row of SNAPSHOT_SCRIPT's `actions` (see snapshot-script.ts). */
 export interface RawRow {
@@ -23,7 +23,22 @@ export interface RawRow {
   readonly href?: string;
   readonly formAction?: string;
   readonly secret?: boolean;
+  readonly gestures?: readonly string[];
+  readonly range?: {
+    readonly min: number;
+    readonly max: number;
+    readonly step: number;
+    readonly now: number;
+  };
 }
+
+const GESTURES: ReadonlySet<string> = new Set([
+  'click',
+  'dblclick',
+  'contextmenu',
+  'hover',
+  'drag',
+]);
 
 export interface RawSnapshot {
   readonly url: string;
@@ -118,5 +133,15 @@ function element(
     ...(row.near ? { near: row.near } : {}),
     ...(row.box ? { box: row.box } : {}),
     ...(options ? { options } : {}),
+    ...(gesturesOf(row) ? { gestures: gesturesOf(row) } : {}),
+    ...(row.range &&
+    [row.range.min, row.range.max, row.range.step, row.range.now].every(Number.isFinite)
+      ? { range: { ...row.range } }
+      : {}),
   };
+}
+
+function gesturesOf(row: RawRow): readonly Gesture[] | undefined {
+  const list = (row.gestures ?? []).filter((gesture): gesture is Gesture => GESTURES.has(gesture));
+  return list.length ? [...new Set(list)] : undefined;
 }
