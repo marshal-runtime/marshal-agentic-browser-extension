@@ -43,6 +43,19 @@ describe('step engine: one decide call per step', () => {
     expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);
   });
 
+  it('does not ask page_ready, nor wait, when the target says its state is complete (an app with no window)', async () => {
+    const target = new FakeTarget([{ ...page(URL, [el('e1')]), ready: true }]);
+    const decider = new FakeDecider([
+      { choice: 'click e1', pageReady: 0.01 },
+      { choice: 'done', goalMet: 0.95 },
+    ]);
+    const result = await run(target, decider, { goal: 'open a window' });
+    expect(result.status).toBe('done');
+    expect(Object.keys(decider.judged[0]?.questions ?? {})).not.toContain('page_ready');
+    expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);
+    expect(result.trace.some((step) => step.note === 'page not ready: waited')).toBe(false);
+  });
+
   it('sends no image when vision is off', async () => {
     const target = new FakeTarget([page(URL, [el('e1')])]);
     const decider = new FakeDecider([{ choice: 'done', goalMet: 0.9 }]);

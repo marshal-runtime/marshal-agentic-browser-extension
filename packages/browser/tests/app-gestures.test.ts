@@ -132,7 +132,10 @@ describe('app target: gestures by Accessibility action', () => {
 
 describe('app target: menu commands without real input', () => {
   /** An app with no window open: the helper answers its menu commands, zero-sized (their menus are closed). */
-  function noWindow(reopenedWindow: unknown = null): AxCaller & { requests: AxHelperRequest[] } {
+  function noWindow(
+    reopenedWindow: unknown = null,
+    copies = 1,
+  ): AxCaller & { requests: AxHelperRequest[] } {
     const requests: AxHelperRequest[] = [];
     return {
       requests,
@@ -142,6 +145,7 @@ describe('app target: menu commands without real input', () => {
           return Promise.resolve({
             ok: true,
             window: null,
+            copies,
             text: 'No window is open for TextEdit',
             elements: [
               {
@@ -203,6 +207,24 @@ describe('app target: menu commands without real input', () => {
     expect(await app.act({ kind: 'click', ref: 'e3' })).toEqual({ ok: true });
     expect(ax.requests.at(-1)).toMatchObject({ op: 'reopen', pid: 9 });
     expect(ax.requests.at(-1)).not.toHaveProperty('allowForeground');
+  });
+
+  it('marks a state with no window as ready, so the engine does not ask whether it has loaded', async () => {
+    const app = new AppTarget({
+      app: { pid: 9, bundleId: 'com.apple.TextEdit', name: 'TextEdit' },
+      ax: noWindow(),
+    });
+    expect((await app.snapshot()).ready).toBe(true);
+  });
+
+  it('does not offer the reopen when two copies of the app run, and says why', async () => {
+    const app = new AppTarget({
+      app: { pid: 9, bundleId: 'com.apple.TextEdit', name: 'TextEdit' },
+      ax: noWindow(null, 2),
+    });
+    const snapshot = await app.snapshot();
+    expect(snapshot.elements.map((element) => element.node)).toEqual(['m1', 'm2']);
+    expect(snapshot.text).toContain('2 copies');
   });
 
   it('says so when the reopen opened no window', async () => {

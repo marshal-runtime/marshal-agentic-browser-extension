@@ -172,8 +172,8 @@ export class AppTarget implements Target {
 
   async snapshot(): Promise<Snapshot> {
     const allowReal = this.options.allowRealInput === true;
-    // Menus that open on screen only with real input allowed; otherwise their commands, read and pressed with every menu
-    // closed (an app with no window open still offers File > New).
+    // Menus that open on screen only with real input allowed; otherwise, when the app has no window, their commands, read
+    // and pressed with every menu closed (File > New). The helper lists those only without a window.
     const raw = await this.helper(
       { op: 'snapshot', menus: allowReal, menuCommands: !allowReal },
       15_000,
@@ -199,7 +199,9 @@ export class AppTarget implements Target {
       elements.push(element);
       this.entries.set(ref, { element, frame: [item.x, item.y, item.w, item.h], ocr: false });
     }
-    if (!window) {
+    // A reopen is addressed to the bundle, so it is offered only when this is the one running copy.
+    const copies = typeof raw['copies'] === 'number' ? raw['copies'] : 0;
+    if (!window && copies === 1) {
       // An app with no window still opens one the way a click on its Dock icon does (a reopen event; the app is not
       // brought forward), so a goal that needs a document or the main window has a step to take.
       const ref = `e${String(elements.length + 1)}`;
@@ -228,7 +230,12 @@ export class AppTarget implements Target {
       title,
       text: window
         ? this.lastText
-        : `${this.options.app.name} has no open window. Its menu commands are listed (Menu > Item), and opening a window the way its Dock icon does.`,
+        : `${this.options.app.name} has no open window. Its menu commands are listed (Menu > Item)` +
+          (copies === 1
+            ? ', and opening a window the way its Dock icon does.'
+            : `; opening a window the way its Dock icon does is not offered, because ${String(copies)} copies of it are running and that would reach whichever copy the system picks.`),
+      // Nothing loads in an app with no window: its state is complete as read.
+      ...(window ? {} : { ready: true }),
       elements,
       canScrollDown: raw['canScrollDown'] === true,
       canScrollUp: raw['canScrollUp'] === true,
