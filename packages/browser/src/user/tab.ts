@@ -28,7 +28,7 @@ import type {
   Target,
   TargetAction,
 } from '../target.js';
-import { EDITING_KEYS, unsupportedOn } from '../target.js';
+import { editsText, unsupportedOn } from '../target.js';
 import {
   BRIDGE_GESTURE_VERBS,
   BridgeError,
@@ -182,7 +182,7 @@ export class UserTab implements Target {
       case 'press': {
         // The bridge cannot say which field has focus: a key that edits text is refused while the page shows any
         // secret field (the person's password stays theirs).
-        if (EDITING_KEYS.has(action.key) && (this.last?.elements ?? []).some(isSecret))
+        if (editsText(action.key) && (this.last?.elements ?? []).some(isSecret))
           return {
             ok: false,
             error:

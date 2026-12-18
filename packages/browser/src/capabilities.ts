@@ -41,7 +41,14 @@ import {
 } from './user/chrome-install.js';
 import { AxHelperClient, resolveAxHelperPath } from './app/ax-helper-client.js';
 import * as sessionOps from './session-ops.js';
-import { MODIFIERS, PRESS_KEYS, type Modifier, type PressKey } from './target.js';
+import {
+  MODIFIERS,
+  PRESS_KEYS,
+  isPressChar,
+  type Modifier,
+  type PressChar,
+  type PressKey,
+} from './target.js';
 import { UserTab } from './user/tab.js';
 import { DexterHands, pointerCapable, type HandsConfiguration } from './hands/hands.js';
 
@@ -1053,16 +1060,20 @@ export function parseAction(value: unknown): TargetAction {
     }
     case 'press': {
       const key = action['key'];
-      if (typeof key !== 'string' || !(PRESS_KEYS as readonly string[]).includes(key)) break;
+      if (typeof key !== 'string') break;
+      const named = (PRESS_KEYS as readonly string[]).includes(key);
+      if (!named && !isPressChar(key)) break;
       const modifiers = action['modifiers'] ?? [];
       if (
         !Array.isArray(modifiers) ||
         !modifiers.every((modifier) => (MODIFIERS as readonly unknown[]).includes(modifier))
       )
         break;
+      // A character goes alone or with Shift: Control/Meta/Alt would make it a shortcut (Meta+V pastes).
+      if (!named && modifiers.some((modifier) => modifier !== 'Shift')) break;
       return {
         kind: 'press',
-        key: key as PressKey,
+        key: named ? (key as PressKey) : (key as PressChar),
         modifiers: [...new Set(modifiers as Modifier[])],
       };
     }
