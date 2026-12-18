@@ -58,7 +58,7 @@ import type {
   Still,
   Viewport,
 } from '../target.js';
-import { CAPTURE_MAX_CSS, EDITING_KEYS } from '../target.js';
+import { CAPTURE_MAX_CSS, editsText, isPressChar, type PressChar } from '../target.js';
 
 const VIEWPORT = { width: 1280, height: 800 } as const;
 const NAVIGATION_TIMEOUT_MS = 20_000;
@@ -154,6 +154,18 @@ const KEY_EVENTS: Readonly<
   PageDown: { key: 'PageDown', code: 'PageDown', vk: 34 },
 };
 const MODIFIER_BITS: Readonly<Record<Modifier, number>> = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
+/** The CDP key event for one printable character (US layout key codes for letters and digits). */
+const charEvent = (char: PressChar): { key: string; code: string; vk: number; text: string } => {
+  const upper = char.toUpperCase();
+  const letter = upper >= 'A' && upper <= 'Z';
+  const digit = char >= '0' && char <= '9';
+  return {
+    key: char,
+    code: letter ? `Key${upper}` : digit ? `Digit${char}` : '',
+    vk: letter || digit ? upper.charCodeAt(0) : 0,
+    text: char,
+  };
+};
 
 /** Whether the focused element (through same-origin frames and open shadow roots) is a secret field. */
 export const FOCUSED_SECRET_SCRIPT = `
@@ -1241,15 +1253,18 @@ export class ManagedTab implements Target {
         };
   }
 
-  private async press(key: PressKey, modifiers: readonly Modifier[]): Promise<ActOutcome> {
+  private async press(
+    key: PressKey | PressChar,
+    modifiers: readonly Modifier[],
+  ): Promise<ActOutcome> {
     // A key that edits text never reaches a focused password, code or card field.
-    if (EDITING_KEYS.has(key) && (await this.evaluate(FOCUSED_SECRET_SCRIPT)) === true)
+    if (editsText(key) && (await this.evaluate(FOCUSED_SECRET_SCRIPT)) === true)
       return {
         ok: false,
         error:
           'secret-field: a password, code or card field has focus; the person types it themselves',
       };
-    const event = KEY_EVENTS[key];
+    const event = isPressChar(key) ? charEvent(key) : KEY_EVENTS[key];
     const bits = modifiers.reduce((sum, modifier) => sum | MODIFIER_BITS[modifier], 0);
     const base = {
       key: event.key,

@@ -98,7 +98,11 @@ export type TargetAction =
   | { readonly kind: 'forward' }
   | { readonly kind: 'reload' }
   | { readonly kind: 'hover'; readonly ref: string }
-  | { readonly kind: 'press'; readonly key: PressKey; readonly modifiers: readonly Modifier[] }
+  | {
+      readonly kind: 'press';
+      readonly key: PressKey | PressChar;
+      readonly modifiers: readonly Modifier[];
+    }
   | { readonly kind: 'upload'; readonly ref: string; readonly paths: readonly string[] }
   // Mouse gestures with real (CDP) mouse events, managed Chrome only; another backend answers `unsupported`.
   | { readonly kind: 'double_click'; readonly ref: string }
@@ -158,6 +162,19 @@ export const PRESS_KEYS = [
 export type PressKey = (typeof PRESS_KEYS)[number];
 /** Keys that change the text of a focused field: refused while a secret field has focus. */
 export const EDITING_KEYS: ReadonlySet<PressKey> = new Set(['Backspace', 'Delete', 'Space']);
+/**
+ * One printable character pressed as a single key: type-ahead in a closed <select> (the only way to pick an option in
+ * the person's own Chrome on macOS, where a click or an arrow key opens the native menu) or a one-letter shortcut.
+ * Sent with no modifier but Shift (so never Meta+V), and refused like an editing key while a secret field has focus.
+ */
+export type PressChar = string & { readonly __pressChar: true };
+export const isPressChar = (key: string): key is PressChar => {
+  const point = key.codePointAt(0);
+  return point !== undefined && String.fromCodePoint(point) === key && /^\P{C}$/u.test(key);
+};
+/** Whether pressing `key` can put text into the focused field. */
+export const editsText = (key: PressKey | PressChar): boolean =>
+  isPressChar(key) || EDITING_KEYS.has(key);
 export const MODIFIERS = ['Alt', 'Control', 'Meta', 'Shift'] as const;
 export type Modifier = (typeof MODIFIERS)[number];
 

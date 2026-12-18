@@ -106,7 +106,7 @@ const out = async (
   (await s.invoke(name, input)).output as Record<string, unknown>;
 
 describe('parseAction: the session-only kinds', () => {
-  it('press takes named keys and modifiers only', () => {
+  it('press takes named keys, or one printable character with no shortcut modifier', () => {
     expect(parseAction({ kind: 'press', key: 'Enter' })).toEqual({
       kind: 'press',
       key: 'Enter',
@@ -117,9 +117,24 @@ describe('parseAction: the session-only kinds', () => {
       key: 'Tab',
       modifiers: ['Shift'],
     });
-    // A printable character (and so Meta+V, a paste) is not a key press: text goes through type.
-    expect(() => parseAction({ kind: 'press', key: 'a' })).toThrow(/BROWSER_BAD_INPUT/);
+    // One character is a single key (type-ahead in a closed <select>); text still goes through type.
+    expect(parseAction({ kind: 'press', key: 'E' })).toEqual({
+      kind: 'press',
+      key: 'E',
+      modifiers: [],
+    });
+    expect(parseAction({ kind: 'press', key: 'a', modifiers: ['Shift'] })).toEqual({
+      kind: 'press',
+      key: 'a',
+      modifiers: ['Shift'],
+    });
+    expect(() => parseAction({ kind: 'press', key: 'ab' })).toThrow(/BROWSER_BAD_INPUT/);
+    expect(() => parseAction({ kind: 'press', key: '\n' })).toThrow(/BROWSER_BAD_INPUT/);
+    // Never a shortcut: Meta+V would paste the clipboard.
     expect(() => parseAction({ kind: 'press', key: 'v', modifiers: ['Meta'] })).toThrow(
+      /BROWSER_BAD_INPUT/,
+    );
+    expect(() => parseAction({ kind: 'press', key: 'c', modifiers: ['Control'] })).toThrow(
       /BROWSER_BAD_INPUT/,
     );
     expect(() => parseAction({ kind: 'press', key: 'Enter', modifiers: ['Hyper'] })).toThrow(

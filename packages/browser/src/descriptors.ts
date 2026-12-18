@@ -233,7 +233,11 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
             url: { type: 'string' },
             direction: { enum: ['down', 'up'] },
             ms: { type: 'number' },
-            key: { enum: [...PRESS_KEYS] },
+            key: {
+              anyOf: [{ enum: [...PRESS_KEYS] }, { type: 'string', minLength: 1, maxLength: 2 }],
+              description:
+                'A named key, or one printable character (type-ahead in a closed <select>, a one-letter shortcut; no Control/Meta/Alt).',
+            },
             modifiers: { type: 'array', items: { enum: [...MODIFIERS] } },
             paths: { type: 'array', items: { type: 'string' } },
           },
