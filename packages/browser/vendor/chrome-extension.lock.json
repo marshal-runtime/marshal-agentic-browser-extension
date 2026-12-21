@@ -1,23 +1,25 @@
 {
   "repository": "https://github.com/zyg-edge/marley-browser-extension",
   "branch": "main",
-  "commit": "6fc42b1651fe3ccfabe4b4c8772e178229899029",
+  "commit": "f6583542326acee689d2c92258f366e33f7041ca",
   "path": "chrome-extension",
   "channel": "developer",
-  "version": "0.5.2",
+  "version": "0.9.48",
   "extensionId": "hoeikcjhdgpjcbdjjkkfngdencimlnok",
   "files": {
-    "background.js": "553038de8962542770e4b4baff1f68804cbd88a967383e2cacf56006037bf3d4",
+    "background.js": "ed9aa74e57367778a90fe6e1c6d095d0444b30d275e08b587987d64b05fd4b33",
     "gestures.js": "6853747cad2fda07c4bdbfd5c5f0a97177978e2779b2de015cf763729a505c81",
     "icons/icon128.png": "995b42005cc13da886e384714004d29f649e8e9043697f7a8ea63ddc32a140b6",
     "icons/icon16.png": "8daf8ae3f180eb3fc7a3e0b1a430d44a8495bc50e099b3bc23938774430aa2e3",
     "icons/icon32.png": "82cef53efed2a830b389cb6c82aee5865132308d7817fc98aa547298f906da2b",
     "icons/icon48.png": "5b9062d7fa1b95fe17301d226e71ff4922927d506a7d69d637c4cf6bfa768204",
     "install-channel.js": "e592ec4d763784dbf0e38ba3435835a6c28d844c9aea658d2b3c0ca591d1b24d",
-    "manifest.json": "d9f9f915d9b0c4b99c17cd26785d0900f0289f65ca9c8fd2e293c01fd01933bb",
-    "page.js": "e405c2084d50cf22d32f33c337ab9373c181ab278bd4fd7e91673e2f44eb7a76",
-    "popup.html": "9b28a04cda4233c34e190fd56c965e6789d70032729cb730fdfda2f7c544ea28",
-    "popup.js": "67fa44852bd9cd4401c357ebe0fedabd96690fa0ea54b62ad580d574f911d7e7"
+    "manifest.json": "44b083a84cd096129dfd8e00c8de1319ea1adc1f055ca9ef54e9ccae60f098bc",
+    "page.js": "4213008f0568c61d3f9d4b830556b245e25b5d0b991ad53415d995c9e7c026b5",
+    "popup.html": "61ca4f66de6611ecb47efc38fa4edd681d1c4526148002507a1bf41ab8a0d26d",
+    "popup.js": "bed75c600cac68e85fdf73282eee84709611b3189b632bd41efb4109cdf07ac7",
+    "sidepanel.html": "b5f6425d72062e4d2c3ac95a5537194f3d667f18d52993faa67fa3f8f1701b81",
+    "sidepanel.js": "0da1c99d2b1ca35c6069f354af0a027f30d79bfbf4e0f6160597f7e37b98aea8"
   },
-  "treeSha256": "aac21509fa5af42654dd07a7533e8bc2d597275c7cee7beca7fe6073e118ec9d"
+  "treeSha256": "520574ef589f3de15cfd094a2d84d711ad2af192a6b68f2d90181f03b0f87585"
 }
