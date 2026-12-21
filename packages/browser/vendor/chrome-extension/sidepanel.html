@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Marley</title>
+    <style>
+      :root {
+        --canvas: #121212; --surface: #1b1b1b; --line: #2e2e2e; --fg: #f2f2f2; --muted: #a3a3a3;
+        --accent: #e3ff45; --on-accent: #121212; --warn: #f2c94c; --danger: #ff7a45; --ok: #6fcf97;
+        --font: "Instrument Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+        --display: Syne, "Instrument Sans", system-ui, sans-serif;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; background: var(--canvas); color: var(--fg); font: 13px/1.45 var(--font); }
+      body { min-width: 300px; padding: 14px 14px 20px; }
+      button, input { font: inherit; color: inherit; }
+      button { cursor: pointer; }
+      p { margin: 0; }
+      :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      [hidden] { display: none !important; }
+
+      .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+      .who { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+      .mark { align-self: center; flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+      .name { font: 700 17px/1 var(--display); letter-spacing: -0.01em; }
+      .for { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .status { flex: none; display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; font-weight: 600; }
+      .status i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+      .status.on i { background: var(--ok); }
+      .status.off i { background: var(--danger); }
+
+      .notice { margin-bottom: 10px; padding: 9px 11px; border: 1px solid var(--line); border-left: 3px solid var(--warn); border-radius: 10px; background: var(--surface); font-size: 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; overflow-wrap: anywhere; }
+
+      main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+      main > * { min-width: 0; }
+      .card { padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+      .eyebrow { margin-bottom: 8px; color: var(--muted); font-size: 12px; font-weight: 600; }
+      .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+
+      .presence { display: flex; align-items: center; gap: 12px; }
+      .orb { flex: none; width: 36px; height: 36px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #f4ffb0, var(--accent) 55%, #9bb400); opacity: 0.35; }
+      .orb[data-state="calling"] { opacity: 0.7; animation: breathe 1.1s ease-in-out infinite; }
+      .orb[data-state="live"] { opacity: 1; animation: breathe 2.6s ease-in-out infinite; }
+      .orb[data-state="working"] { opacity: 1; animation: breathe 0.8s ease-in-out infinite; }
+      .orb[data-state="muted"] { opacity: 0.6; }
+      @keyframes breathe { 0%, 100% { transform: scale(0.92); } 50% { transform: scale(1.06); } }
+      .state { font-weight: 600; font-size: 13.5px; }
+      .doing { margin-top: 1px; color: var(--muted); font-size: 12px; }
+      .said { margin-top: 12px; padding: 10px 12px; border-radius: 12px; background: var(--canvas); font-size: 13px; line-height: 1.45; max-height: 9.5em; overflow-y: auto; overflow-wrap: anywhere; }
+
+      .pin { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; padding: 9px 10px 9px 12px; border: 1px solid var(--line); border-left: 3px solid var(--ok); border-radius: 10px; background: var(--canvas); }
+      .pin[data-state="lost"] { border-left-color: var(--danger); }
+      .pin[data-state="none"] { border-left-color: var(--warn); }
+      .pinText { min-width: 0; }
+      .pinLabel { color: var(--muted); font-size: 11px; font-weight: 600; }
+      .pinWhat { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .btn { min-height: 34px; padding: 0 14px; border: 1px solid var(--line); border-radius: 999px; background: transparent; font-weight: 600; font-size: 12.5px; }
+      .btn:hover { border-color: var(--muted); }
+      .btn.lime { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+      .btn.lime:hover { background: #d4f02f; }
+      .btn.ghost { border-color: transparent; color: var(--muted); }
+      .btn.ghost:hover { border-color: var(--line); }
+      .btn.line { border-color: var(--accent); color: var(--accent); }
+      .capture { margin-top: 8px; gap: 6px; flex-wrap: wrap; }
+      .capture .btn { min-height: 30px; padding: 0 11px; font-size: 12px; }
+      .picks { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+      .pick { position: relative; display: flex; align-items: center; gap: 8px; max-width: 100%; padding: 6px 28px 6px 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--canvas); }
+      .pick img { width: 56px; height: 42px; object-fit: cover; border-radius: 6px; display: block; }
+      .pick .pickText { max-width: 190px; color: var(--muted); font-size: 11.5px; line-height: 1.3; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+      .pick .pickX { position: absolute; top: 4px; right: 4px; width: 20px; height: 20px; min-height: 0; padding: 0; border-radius: 50%; font-size: 12px; line-height: 1; }
+      .btn[disabled] { opacity: 0.45; cursor: default; }
+      .talk { min-width: 108px; min-height: 40px; font-size: 14px; }
+
+      .askForm { display: flex; gap: 6px; margin-top: 12px; }
+      input[type="text"] { flex: 1; min-width: 0; height: 36px; padding: 0 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--canvas); }
+      input[type="text"]::placeholder { color: #7a7a7a; }
+
+      .ask { margin-top: 12px; padding: 10px 12px; border: 1px solid #e3ff4566; border-radius: 12px; background: var(--canvas); }
+      .ask .eyebrow { margin-bottom: 4px; }
+      .ask .row { margin-top: 10px; }
+      .carry { border-color: #e3ff4566; }
+      .carry .what { font-weight: 600; font-size: 14px; }
+      .item { padding: 12px 0; border-top: 1px solid var(--line); }
+      .item:first-child { padding-top: 0; border-top: 0; }
+      .item:last-child { padding-bottom: 0; }
+      .what { font-weight: 600; overflow-wrap: anywhere; }
+      .made { display: inline-block; margin: 6px 10px 0 0; font-size: 13px; font-weight: 600; color: var(--accent, inherit); }
+      .why { margin-top: 3px; color: var(--muted); font-size: 12px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+      .gap { margin-top: 6px; padding-left: 8px; border-left: 2px solid var(--warn); font-size: 12px; }
+      .item .row { margin-top: 10px; }
+
+      .did { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+      .did li { display: flex; gap: 8px; font-size: 12.5px; overflow-wrap: anywhere; }
+      .did li::before { content: ""; flex: none; width: 5px; height: 5px; margin-top: 7px; border-radius: 50%; background: var(--muted); }
+      .did li:first-child::before { background: var(--accent); }
+
+      .work { margin: 0; padding: 0; list-style: none; display: grid; gap: 10px; }
+      .work li { display: grid; grid-template-columns: 6px 1fr; column-gap: 9px; }
+      .work .dot { width: 6px; height: 6px; margin-top: 6px; border-radius: 50%; background: var(--ok); }
+      .work .on .dot { background: var(--accent); animation: glow 1.6s ease-in-out infinite; }
+      .work .dot.warn { background: var(--warn); }
+      .work .what { font-weight: 500; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+      @keyframes glow { 50% { opacity: 0.35; } }
+      @media (prefers-reduced-motion: reduce) { .work .on .dot { animation: none; } }
+
+      footer { margin-top: 14px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
+      footer a { color: var(--fg); font-weight: 600; text-decoration: none; }
+      footer a:hover { text-decoration: underline; }
+      .lang { display: inline-flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+      .lang button { padding: 3px 8px; border: 0; background: transparent; color: var(--muted); font-size: 11px; font-weight: 700; }
+      .lang button[aria-pressed="true"] { background: var(--line); color: var(--fg); }
+      details { flex-basis: 100%; }
+      summary { cursor: pointer; width: fit-content; }
+      details .row { margin-top: 8px; }
+      @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+    /* Look only: no write controls, and the pinned tab is what he reads. Otherwise the pin box is not needed. */
+    body[data-look-only="on"] #waiting, body[data-look-only="on"] #steps { display: none; }
+    body:not([data-look-only="on"]) #pin { display: none; }
+    body.dropping::after { content: "Drop to send to Marley"; position: fixed; inset: 8px; display: flex; align-items: center; justify-content: center; border: 2px dashed var(--accent, #6b5cff); border-radius: 12px; background: rgba(107, 92, 255, 0.08); font-weight: 600; pointer-events: none; z-index: 50; }
+  </style>
+  </head>
+  <body>
+    <header class="top">
+      <div class="who"><span class="mark" aria-hidden="true"></span><span class="name">Marley</span><span id="brandLine" class="for"></span></div>
+      <span id="conn" class="status"><i></i><span id="connText">Checking</span></span>
+    </header>
+    <p id="notice" class="notice" role="status" hidden></p>
+    <main>
+      <section id="call" class="card" aria-label="Talk to Marley">
+        <div class="presence">
+          <span id="orb" class="orb" data-state="idle" aria-hidden="true"></span>
+          <div>
+            <p id="voiceLine" class="state" role="status">He sees the tab you are on and works it for you.</p>
+            <p id="doing" class="doing" hidden></p>
+          </div>
+        </div>
+        <label class="pinLabel" style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="lookOnly"> Look only: Marley reads one pinned tab and changes nothing</label>
+        <label class="pinLabel" style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="saveVoice"> Save Marley’s audio locally</label>
+    <div id="pin" class="pin">
+          <div class="pinText"><p class="pinLabel">Reading only</p><p id="pinWhat" class="pinWhat"></p></div>
+          <button id="pinBtn" class="btn" type="button">Pin this tab</button>
+        </div>
+        <p id="said" class="said" hidden></p>
+        <div id="pressAsk" class="ask" role="group" aria-labelledby="pressAskLabel" hidden>
+          <p id="pressAskLabel" class="eyebrow">Marley asks before he presses</p>
+          <p id="pressAskWhat" class="what"></p>
+          <p id="pressAskWhy" class="why" hidden></p>
+          <div class="row">
+            <button id="pressAskOk" class="btn lime" type="button">OK</button>
+            <button id="pressAskNo" class="btn ghost" type="button">Not now</button>
+          </div>
+        </div>
+        <div class="row">
+          <button id="talk" class="btn lime talk" type="button">Talk</button>
+          <button id="mute" class="btn" type="button" hidden>Mute</button>
+          <button id="endCall" class="btn ghost" type="button" hidden>End</button>
+          <button id="hear" class="btn line" type="button" hidden>Tap to hear him</button>
+          <button id="allowMic" class="btn line" type="button" hidden>Allow the mic</button>
+        </div>
+        <form id="askForm" class="askForm">
+          <input id="askInput" type="text" placeholder="Or type what you want done" maxlength="400" aria-label="Type to Marley" autocomplete="off" />
+          <button class="btn" type="submit">Send</button>
+        </form>
+        <div id="picks" class="picks" hidden aria-label="What you are sending to Marley"></div>
+        <div class="row capture" role="group" aria-label="Send to Marley">
+          <button id="pickArea" class="btn line" type="button" title="Drag over part of the page">Select area</button>
+          <button id="pickText" class="btn" type="button" title="The words you selected on the page">Selected text</button>
+          <button id="pickTab" class="btn" type="button" title="A picture of the whole tab">Whole tab</button>
+        </div>
+      </section>
+      <section id="carry" class="card carry" aria-labelledby="carryLabel" hidden>
+        <p id="carryLabel" class="eyebrow">From your Marley page</p>
+        <p id="carryText" class="what"></p>
+        <div class="row">
+          <button id="carryStart" class="btn lime" type="button">Start</button>
+          <button id="carryNo" class="btn ghost" type="button">Not now</button>
+        </div>
+      </section>
+      <section id="did" class="card" aria-labelledby="didLabel" hidden>
+        <p id="didLabel" class="eyebrow">What he did</p>
+        <ol id="didList" class="did"></ol>
+      </section>
+      <section id="work" class="card" aria-labelledby="workLabel" hidden>
+        <p id="workLabel" class="eyebrow">Working for you</p>
+        <ol id="workList" class="work"></ol>
+      </section>
+      <section id="waiting" class="card" aria-labelledby="waitingLabel" hidden>
+        <p id="waitingLabel" class="eyebrow">Needs you</p>
+        <div id="waitingList"></div>
+      </section>
+      <section id="steps" class="card" aria-labelledby="stepsLabel" hidden>
+        <p id="stepsLabel" class="eyebrow">You said OK, still to do</p>
+        <div id="stepList"></div>
+      </section>
+    </main>
+    <footer>
+      <a id="openToday" href="http://localhost:3107/live" target="_blank" rel="noreferrer">Open Today</a>
+      <span class="lang" role="group" aria-label="Language"><button id="langEn" type="button" aria-pressed="true">EN</button><button id="langHe" type="button" aria-pressed="false">HE</button></span>
+      <details id="settings">
+        <summary>Marley's address</summary>
+        <div class="row">
+          <input id="origin" type="text" spellcheck="false" aria-label="Marley address" placeholder="http://localhost:3107" />
+          <button id="saveOrigin" class="btn" type="button">Save</button>
+        </div>
+      </details>
+    </footer>
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>
