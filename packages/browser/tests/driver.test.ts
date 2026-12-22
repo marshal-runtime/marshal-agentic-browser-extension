@@ -350,17 +350,97 @@ describe('the ref of an element', () => {
   });
 });
 
+describe('a turn that ends in words', () => {
+  const END = { answer: 'It costs 42.', data: { price: 42 } };
+  const said = (goalMet: number, end: unknown = END): FakeDecider =>
+    new FakeDecider([{ choice: 'done', goalMet }], undefined, end);
+  const shop = (): FakeTarget => new FakeTarget([page(URL, [el('e1')])]);
+  const WANTED = { goal: 'get the price', want: { data: PRICE } };
+
+  it('ends the task when the decision model says the goal is met', async () => {
+    const decider = said(0.9);
+    const drive = new FakeDrive([[['click', { ref: 'p1e1' }]], 'It costs']);
+    const result = await run(shop(), drive, WANTED, { decider });
+    expect(result).toMatchObject({ status: 'done', ...END });
+    expect(result.stats).toMatchObject({ driver: 'gemini-4-live', unusedCalls: 0 });
+    expect(Object.keys(decider.judged[0]?.questions ?? {})).toEqual(['goal_met']);
+    expect(decider.judged[0]?.state).toContain('full page text with the price 42 EUR');
+    expect(decider.extracted).toHaveLength(1);
+    expect(drive.sent).toHaveLength(2);
+    expect(result.trace.map(({ note }) => note ?? '').join()).toContain('goal_met 0.90');
+  });
+
+  it('gives an answer when no data was asked for', async () => {
+    const decider = said(0.9, { answer: 'It is pressed.' });
+    const result = await run(shop(), new FakeDrive(['It is']), { goal: 'press it' }, { decider });
+    expect(result).toMatchObject({ status: 'done', answer: 'It is pressed.' });
+  });
+
+  it('goes on when the goal is not met, asked about once in a row', async () => {
+    const decider = said(0.1);
+    const target = shop();
+    const drive = new FakeDrive([
+      'I will',
+      'Now I',
+      [['click', { ref: 'p3e1' }]],
+      [finish({ answer: 'Pressed.' })],
+    ]);
+    const result = await run(target, drive, { goal: 'press it' }, { decider });
+    expect(result).toMatchObject({ status: 'done', answer: 'Pressed.' });
+    expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);
+    expect(decider.judged).toHaveLength(1);
+    expect(result.stats.unusedCalls).toBe(1);
+  });
+
+  it('goes on when the decision model does not answer', async () => {
+    const decider = new FakeDecider([], new Error('no model'));
+    const drive = new FakeDrive(['It is', [finish()]]);
+    const result = await run(shop(), drive, { goal: 'press it' }, { decider });
+    expect(result).toMatchObject({ status: 'done', answer: 'It is done.' });
+    expect(result.stats.driver).toBe('gemini-4-live');
+  });
+
+  it('reads the data again when the extract beside the question failed', async () => {
+    const decider = said(0.9, { price: 42 });
+    const extract = decider.extract.bind(decider);
+    let asked = 0;
+    decider.extract = (input) =>
+      (asked += 1) === 1 ? Promise.reject(new Error('refused')) : extract(input);
+    const result = await run(shop(), new FakeDrive(['It costs']), WANTED, { decider });
+    expect(result).toMatchObject({ status: 'done', data: { price: 42 } });
+    expect(asked).toBe(2);
+  });
+
+  it('gives nothing from another site', async () => {
+    const away = page('https://elsewhere.example.org/', [el('e1')]);
+    const target = new FakeTarget([page(URL, [el('e1')]), away]);
+    const drive = new FakeDrive([[['click', { ref: 'p1e1' }]], 'It costs']);
+    const result = await run(target, drive, WANTED, { decider: said(0.9) });
+    expect(result.status).toBe('needs_owner');
+    expect([result.data, result.answer]).toEqual([undefined, undefined]);
+  });
+});
+
 describe('when Gemini cannot drive', () => {
   const decided = (): FakeDecider =>
     new FakeDecider([{ choice: 'click e1' }, { choice: 'done', goalMet: 0.95 }]);
 
   it.each([
-    ['the line cannot be opened', new FakeDrive([], new Error('not offered'))],
-    ['the line drops', new FakeDrive([new Error('the line dropped')])],
-    ['it only talks', new FakeDrive(['Let me see.', 'I think so.', 'Yes.'])],
-  ])('%s: the decision model goes on', async (_name, drive) => {
+    ['the line cannot be opened', new FakeDrive([], new Error('not offered')), decided()],
+    ['the line drops', new FakeDrive([new Error('the line dropped')]), decided()],
+    [
+      'it only talks',
+      new FakeDrive(['Let me see.', 'I think so.', 'Yes.']),
+      // Its first words are asked about: the goal is not met.
+      new FakeDecider([
+        { choice: 'done' },
+        { choice: 'click e1' },
+        { choice: 'done', goalMet: 0.95 },
+      ]),
+    ],
+  ])('%s: the decision model goes on', async (_name, drive, decider) => {
     const target = new FakeTarget([page(URL, [el('e1')])]);
-    const result = await run(target, drive, { goal: 'press it' }, { decider: decided() });
+    const result = await run(target, drive, { goal: 'press it' }, { decider });
     expect(result.status).toBe('done');
     expect(result.stats.driver).toBe('decisions');
     expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);

@@ -15,6 +15,7 @@ import {
   driveInstructions,
   drivePage,
   driveTools,
+  endSchema,
   namesAnother,
   garbled,
   offerOf,
@@ -943,15 +944,11 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       for (const element of page.elements) shownAs.set(refOf(element), { element, page, offers });
       const shot = await markedShot(offers, refOf);
       const picture = shot?.value.mimeType === 'image/jpeg' ? { picture: shot.value.data } : {};
-      const shown = drivePage(
-        {
-          ...page,
-          elements: page.elements.map((element) => ({ ...element, ref: refOf(element) })),
-        },
-        full,
-        sentText,
-        values,
-      );
+      const asShown = {
+        ...page,
+        elements: page.elements.map((element) => ({ ...element, ref: refOf(element) })),
+      };
+      const shown = drivePage(asShown, full, sentText, values);
       const last = owed.at(-1);
       const message = last
         ? {
@@ -1039,12 +1036,16 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       }
       if (turn.calls.length === 0) {
         wordsInRow += 1;
-        recorderFor(
-          'decide',
-          undefined,
-          page,
-          0,
-        )('ok', `words, no call: ${clip(turn.said ?? '', 160)}`);
+        const words = `words, no call: ${clip(turn.said ?? '', 160)}`;
+        const record = recorderFor('decide', undefined, page, 0);
+        if (wordsInRow > 1 || halt) record('ok', words);
+        else {
+          const state = `${driveGoal(input.goal, history, values)}\n${drivePage(asShown, full, null, values)}`;
+          const ended = await confirmEnd(page, state, shot?.value ?? null, (outcome, note) => {
+            record(outcome, `${words}; ${note ?? ''}`);
+          });
+          if (ended) return ended;
+        }
         if (wordsInRow > MAX_WORDS_IN_ROW) driveLost('it keeps answering in words');
         return null;
       }
@@ -1149,13 +1150,91 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       return null;
     };
 
+    // Like data, words about a page the tab was moved to do not answer for the task's site.
+    const answerOf = (said: unknown): { readonly answer?: string } =>
+      typeof said === 'string' && said && !leftHome(home, snapshot?.url ?? '', allowedSites)
+        ? { answer: String(unmaskValues(said, values)) }
+        : {};
+
+    /**
+     * A drive that stops calling and talks mostly means it is done, and asking it for `finish` costs seconds: one
+     * question to the decision model says whether the goal is met, with the answer and the data read beside it. Null: it
+     * is not met, or nobody could say, and the drive is asked to go on.
+     */
+    const confirmEnd = async (
+      page: Snapshot,
+      state: string,
+      shot: Shot | null,
+      record: Recorder,
+    ): Promise<TaskResult | null> => {
+      const reading = speculate(
+        {
+          target: deps.target,
+          decider: deps.decider,
+          goal: input.goal,
+          schema: endSchema(input.want?.data),
+          vision,
+          resultText: RESULT_TEXT,
+          values,
+        },
+        page,
+        signature(page),
+      );
+      const goOn = (note: string): null => {
+        unusedCalls += 1;
+        record('ok', note);
+        return null;
+      };
+      modelCalls += 2;
+      const began = now();
+      let goalMet: number;
+      try {
+        const output = await guard(() =>
+          deps.decider.judge({
+            state,
+            ...(shot
+              ? { images: [{ url: `data:${shot.mimeType};base64,${shot.data}`, detail: 'auto' }] }
+              : {}),
+            questions: {
+              goal_met: {
+                type: 'predicate',
+                instructions: deps.instructions?.goalMet ?? GOAL_MET_INSTRUCTIONS,
+              },
+            },
+          }),
+        );
+        inputTokens += output.usage?.input_tokens ?? 0;
+        goalMet = probability(output.answers['goal_met']);
+      } catch (error) {
+        if (error instanceof Cancelled) throw error;
+        return goOn(
+          `the decision model did not say whether the goal is met (${error instanceof DecideError ? error.code : 'ERROR'})`,
+        );
+      }
+      const ms = now() - began;
+      decisions += 1;
+      decisionMs += ms;
+      const said = `goal_met ${goalMet.toFixed(2)} from the decision model in ${String(ms)} ms`;
+      if (goalMet < settings.goalMetThreshold) return goOn(`not the end: ${said}`);
+      if (deps.target.changedSince?.(page)) return goOn(`${said}, but the page moved on`);
+      record('stop', `goal met: ${said}`);
+      phase('extracting');
+      const waited = now();
+      const end = await guard(() =>
+        reading.result.then(
+          ({ choice }) => choice as { answer?: unknown; data?: unknown } | null,
+          () => null,
+        ),
+      );
+      return finishDone({}, null, {
+        ...answerOf(end?.answer),
+        data: end?.data,
+        extractMs: now() - waited,
+      });
+    };
+
     const endDriven = (offer: Offer, call: DriveCall, record: Recorder): Promise<TaskResult> => {
-      const said = call.args['answer'] ?? call.args['why'] ?? call.args['what'];
-      // Like data, words about a page the tab was moved to do not answer for the task's site.
-      const answer =
-        typeof said === 'string' && said && !leftHome(home, snapshot?.url ?? '', allowedSites)
-          ? { answer: String(unmaskValues(said, values)) }
-          : {};
+      const answer = answerOf(call.args['answer'] ?? call.args['why'] ?? call.args['what']);
       switch (offer.kind) {
         case 'done':
           record('stop', 'goal met');
@@ -1930,7 +2009,12 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
   async function finishDone(
     answers: Readonly<Record<string, DecideAnswer>>,
     numbered: NumberedText | null,
-    driven: { readonly answer?: string; readonly data?: unknown } = {},
+    driven: {
+      readonly answer?: string;
+      readonly data?: unknown;
+      /** The data comes from an extract, not from the drive: how long the task waited for it. */
+      readonly extractMs?: number;
+    } = {},
   ): Promise<TaskResult> {
     const extra: { data?: unknown; text?: string; answer?: string } = {
       ...(driven.answer ? { answer: driven.answer } : {}),
@@ -1944,20 +2028,23 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       );
     // Code reads the values the confirming decision pointed at; the extract answers only what it could not.
     const given = unmaskValues(driven.data, values);
-    const drove = given !== undefined && input.want.data && fits(input.want.data, given);
+    const extracted = driven.extractMs !== undefined;
+    const drove =
+      given !== undefined && input.want.data && (extracted || fits(input.want.data, given));
     const read = drove ? given : fields && numbered ? readValues(answers, fields, numbered) : null;
     if (read && input.want.data && !input.want.text) {
       pushTrace({
         step: acted + 1,
-        action: 'read values',
-        say: SAY.readValues,
-        rung: 0,
-        ms: 0,
+        ...(driven.extractMs === undefined
+          ? { action: 'read values', say: SAY.readValues, rung: 0, ms: 0 }
+          : { action: 'extract', say: SAY.extract, rung: 2, ms: driven.extractMs }),
         url: snapshot?.url ?? '',
         outcome: 'ok',
-        note: drove
-          ? 'the data came with finish and fits the schema'
-          : `read ${String(fields?.length ?? 0)} value(s) from the lines the decision pointed at`,
+        note: extracted
+          ? 'started beside the goal question'
+          : drove
+            ? 'the data came with finish and fits the schema'
+            : `read ${String(fields?.length ?? 0)} value(s) from the lines the decision pointed at`,
       });
       return finish('done', undefined, { ...extra, data: read });
     }

@@ -324,6 +324,19 @@ export function drivePage(
     .join('\n');
 }
 
+/** What ends a task whose drive said its end in words: the answer, with the data asked for when there is some. */
+export const endSchema = (
+  data?: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> => ({
+  type: 'object',
+  properties: {
+    answer: text('Everything the goal asks to be told, or that it is done, in a sentence.'),
+    ...(data ? { data } : {}),
+  },
+  required: ['answer', ...(data ? ['data'] : [])],
+  additionalProperties: false,
+});
+
 /** What a drive is told first, before the page. */
 export function driveGoal(
   goal: string,
