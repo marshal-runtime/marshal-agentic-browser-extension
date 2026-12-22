@@ -896,6 +896,8 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     let driveKnowsGoal = false;
     let sentText: string | null = null;
     let wordsInRow = 0;
+    /** Gemini at times asks for the very value it was given: the first time it is told which ones it has. */
+    let toldOfValues = false;
     let pagesShown = 0;
     /**
      * Every element the drive was shown, by the ref it was shown with. The ref names its page (p3e12), because a call may
@@ -1119,8 +1121,15 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
           continue;
         }
         if (STOP_CHOICES.has(offer.kind)) {
-          if (!garbled(call)) return endDriven(offer, call, record);
-          halt = 'its words came through garbled, so call it again';
+          const unused =
+            offer.kind === 'need_value' && !toldOfValues
+              ? [...new Set(offers.flatMap(({ valueName }) => valueName ?? []))]
+              : [];
+          if (!garbled(call) && !unused.length) return endDriven(offer, call, record);
+          toldOfValues ||= unused.length > 0;
+          halt = unused.length
+            ? `supplied and can be typed on this page, by name: ${unused.join(', ')}. When none of them is for it, call need_value again`
+            : 'its words came through garbled, so call it again';
           record('failed', halt);
           answer(call, { ok: false, error: halt });
           errors += 1;

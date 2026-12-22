@@ -167,6 +167,21 @@ describe('a task Gemini Live drives', () => {
     expect(result.answer).toBe('Filled in Eval Tester.');
   });
 
+  it('is told once of a supplied value it can still type before a missing one ends the task', async () => {
+    const need: Call = ['need_value', { what: 'A name.' }];
+    const input = { goal: 'fill in the value "name"', values: { name: 'Eval Tester' } };
+    const drive = new FakeDrive([[need], [['type', { ref: 'p2e1', value: 'name' }]], [finish()]]);
+    const target = new FakeTarget([page(URL, [field])]);
+    expect((await run(target, drive, input)).status).toBe('done');
+    expect(String(drive.sent[1]?.results?.[0]?.result['error'])).toContain('by name: name');
+    const again = await run(
+      new FakeTarget([page(URL, [field])]),
+      new FakeDrive([[need], [need]]),
+      input,
+    );
+    expect(again).toMatchObject({ status: 'needs_input', answer: 'A name.' });
+  });
+
   it('refuses an element the page does not have, and says so', async () => {
     const target = new FakeTarget([page(URL, [el('e1')])]);
     const drive = new FakeDrive([[['click', { ref: 'p1e9' }]], [finish()]]);
