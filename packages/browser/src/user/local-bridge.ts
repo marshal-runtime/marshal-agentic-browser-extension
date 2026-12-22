@@ -335,6 +335,8 @@ const VERBS: Readonly<Record<string, { readonly method: string; readonly timeout
   'browserbridge.wait': { method: 'wait', timeoutMs: 65_000 },
   // browser.live's text marker only: UserTab.markText sends the fixed script of src/page/mark-text.ts, never caller code.
   'browserbridge.markText': { method: 'evaluate' },
+  // The same for browser.live's point_at: UserTab.pointAt sends the fixed script of src/page/point-at.ts.
+  'browserbridge.pointAt': { method: 'evaluate' },
   // Gestures through chrome.debugger on the tab (chrome-extension/gestures.js); sent only to an extension whose hello
   // lists the verb. A slider walked key by key and a drag in steps take longer than a click.
   'browserbridge.hover': { method: 'hover' },

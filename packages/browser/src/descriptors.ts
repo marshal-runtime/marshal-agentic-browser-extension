@@ -692,7 +692,7 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
     version: '0.2.0',
     title: 'Run a Live page tool',
     description:
-      'Runs one tool from browser.live.tools: do / run (a goal or a saved script through the browser.task engine on the session; answers when done, needing the owner or unsure, with its steps and the page), stop (cancels a running do or run at once), look; or a single-step tool (look, click, type, press, scroll, go_to, back, select_text, copy, history; in managed Chrome also the gestures by code double_click, right_click, hover, drag, set_value and click_at; pointer, the Dexter mouse model, only when pointerOffer is on) on a session and answers with ok and the page as it now stands.',
+      'Runs one tool from browser.live.tools: do / run (a goal or a saved script through the browser.task engine on the session; answers when done, needing the owner or unsure, with its steps and the page), stop (cancels a running do or run at once), look; or a single-step tool (look, click, type, press, scroll, go_to, back, point_at, select_text, copy, history; in managed Chrome also the gestures by code double_click, right_click, hover, drag, set_value and click_at; pointer, the Dexter mouse model, only when pointerOffer is on) on a session and answers with ok and the page as it now stands.',
     inputSchema: object({
       sessionId: { type: 'string' },
       kind: { enum: ['browser', 'app'] },
@@ -704,6 +704,9 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
       page: { type: 'string' },
       next: { type: 'string' },
       selected: { type: 'string' },
+      shown: { type: 'array', items: { type: 'string' } },
+      missing: { type: 'array', items: { type: 'string' } },
+      names: { type: 'array', items: { type: 'string' } },
       copied: { type: 'number' },
       note: { type: 'string' },
       pages: { type: 'array', items: { type: 'object' } },
