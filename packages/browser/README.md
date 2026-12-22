@@ -110,7 +110,9 @@ Gemini Live does, through `live.drive.*` of @marshal/live (`src/engine/driver.ts
 lasts the task and opens beside the start navigation. It gets the goal and the page (the whole page's text, the
 elements with their refs, and the marked screenshot where vision is allowed), answers with function calls, and every
 function result is the page as it is afterwards. A call names an offer of the snapshot it was chosen from and runs
-through the same guards as a decided action. Several calls in one message run in order, each re-found on a fresh page
+through the same guards as a decided action. A ref the drive sees names its page (`p3e12`), so a call that comes late
+never lands on another element with the same number; and each call names the element beside its ref: when that is
+another element's name, nothing is pressed. Several calls in one message run in order, each re-found on a fresh page
 like a planned step; after one that fails, stops or opens another page the rest are answered "not done". `finish`
 carries the answer and `want.data`; data that does not fit the schema is dropped and extracted as in rung 2 below.
 
