@@ -235,7 +235,7 @@ export function driveTools(options: {
     tool('ask_owner', 'Stop: the next step is one only the person may take.', {
       why: text('What the person has to do or decide.'),
     }),
-    tool('need_value', 'Stop: a field needs text that was not given.', {
+    tool('need_value', 'Stop: a field asks for text that none of the supplied values is for.', {
       what: text('What the field asks for.'),
     }),
   ];
