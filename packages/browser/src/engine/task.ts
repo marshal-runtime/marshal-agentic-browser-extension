@@ -2426,10 +2426,12 @@ export function promptOf(
   };
   const lines: string[] = [];
   let length = out.length;
+  // Longer text takes nothing from the elements.
+  const max = PROMPT_MAX + Math.max(0, Math.min(snapshot.text.length, textMax) - PROMPT_TEXT);
   for (const element of snapshot.elements) {
     const extra = listensFor(element);
     const line = `[${element.ref}] ${element.role || element.tag} "${maskValues(clip(element.label, 80), values)}"${holds(element)}${extra ? ` (${extra})` : ''}${element.offscreen ? ' (offscreen)' : ''}\n`;
-    if (length + line.length > PROMPT_MAX - PROMPT_TEXT + textMax) break;
+    if (length + line.length > max) break;
     length += line.length;
     lines.push(line);
   }
