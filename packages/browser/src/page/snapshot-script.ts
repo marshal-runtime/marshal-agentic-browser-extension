@@ -74,6 +74,15 @@ const formActionOf = e => {
 };
 const visible = e => !e.closest('[aria-hidden="true"],[inert]') &&
   e.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+// A styled checkbox keeps the real input see-through over the drawing the person sees: it is there to be pressed.
+const isTick = e => e.tagName === 'INPUT' && ['checkbox', 'radio'].includes(e.type);
+const drawn = e => isTick(e) && getComputedStyle(e).opacity === '0' && !!e.parentElement && visible(e.parentElement) &&
+  e.checkVisibility({ checkVisibilityCSS: true });
+// Such a checkbox often has no label of its own: the row it sits in says what it ticks.
+const rowText = e => {
+  const row = e.closest('li,tr,[role="row"],[role="listitem"]');
+  return row ? String(row.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 100) : '';
+};
 const name = (e, seen = new Set()) => {
   if (!e || seen.has(e)) return '';
   seen.add(e);
@@ -84,7 +93,7 @@ const name = (e, seen = new Set()) => {
     (['button', 'submit', 'reset'].includes(e.type) ? e.value : '') || e.getAttribute('alt') ||
     (e.tagName === 'INPUT' ? '' : [...e.childNodes].map(n => n.nodeType === 3 ? n.textContent :
       n.nodeType === 1 && n.getAttribute('aria-hidden') !== 'true' ? name(n, seen) : '').join(' ').trim()) ||
-    e.getAttribute('title') || e.getAttribute('placeholder') || '';
+    e.getAttribute('title') || e.getAttribute('placeholder') || (isTick(e) ? rowText(e) : '') || '';
 };
 const roles = ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemradio',
   'option', 'gridcell', 'combobox', 'textbox', 'searchbox', 'spinbutton', 'slider'];
@@ -177,7 +186,7 @@ const offscreenEls = [];
 const roots = __mjevCollectRoots(document, 0, 0, '', 0);
 for (const { root, offsetX, offsetY, pathPrefix } of roots) {
   for (const e of root.querySelectorAll(selector)) {
-    if (!safe(e) || !visible(e) || e.matches(':disabled') || e.closest('[aria-disabled="true"]')) continue;
+    if (!safe(e) || !(visible(e) || drawn(e)) || e.matches(':disabled') || e.closest('[aria-disabled="true"]')) continue;
     const r = e.getBoundingClientRect(), x = offsetX + r.x + r.width / 2, y = offsetY + r.y + r.height / 2, rname = role(e);
     if (!rname || r.width <= 0 || r.height <= 0) continue;
     const inViewport = x >= 0 && y >= 0 && x < innerWidth && y < innerHeight && !clippedOut(e, r);

@@ -68,6 +68,15 @@ const ICE_SCRIPT = `return await new Promise((resolve) => {
   setTimeout(() => { pc.close(); resolve(types); }, 4000);
 });`;
 
+// A to-do list as most are styled: the real checkbox is see-through over a drawn one, and only its row says what it ticks.
+const LIST = `<!doctype html><html><head><title>List</title></head><body><ul>
+<li style="position:relative"><input type="checkbox" style="opacity:0;position:absolute;width:40px;height:40px" onclick="document.title='Ticked'"><span style="padding-left:48px">buy milk</span></li>
+<li style="opacity:0"><input type="checkbox" style="opacity:0"><span>not shown</span></li>
+</ul></body></html>`;
+
+// Read in an instant, but its load event waits for a picture that takes 6 seconds.
+const SLOW_PICTURE = `<!doctype html><title>Slow picture</title><img src="/slow.png"><a href="/slow-picture?again">Again</a>`;
+
 let server: http.Server;
 /** Every path the fixture server was asked for, with its Host header. */
 const requests: string[] = [];
@@ -84,6 +93,14 @@ beforeAll(async () => {
       response.end(
         `<!doctype html><title>Docs</title><form action="http://localhost:${String(port)}/collect"><label>Search <input name="q" type="search"></label><button>Search</button></form>`,
       );
+    } else if (url.pathname === '/slow-picture') {
+      response.writeHead(200, { 'content-type': 'text/html' });
+      response.end(SLOW_PICTURE);
+    } else if (url.pathname === '/slow.png') {
+      setTimeout(() => response.end(), 6_000);
+    } else if (url.pathname === '/list') {
+      response.writeHead(200, { 'content-type': 'text/html' });
+      response.end(LIST);
     } else if (url.pathname === '/forms') {
       response.writeHead(200, { 'content-type': 'text/html' });
       response.end(FORMS);
@@ -144,6 +161,43 @@ describe.skipIf(!chrome.path)('managed Chrome (real)', () => {
       const fresh = await ManagedTab.open(launcher, 'visitor');
       expect(await fresh.cookies()).toEqual([]);
       await fresh.close();
+    } finally {
+      await launcher.closeAll();
+    }
+  }, 60_000);
+
+  it('lists a checkbox that is see-through over its drawing, named by its row, and ticks it', async () => {
+    const launcher = new ChromeLauncher();
+    try {
+      const tab = await ManagedTab.open(launcher, 'visitor');
+      await tab.act({ kind: 'navigate', url: `${base}/list` });
+      const boxes = (await tab.snapshot()).elements.filter(
+        (element) => element.role === 'checkbox',
+      );
+      expect(boxes.map((element) => element.label)).toEqual(['buy milk']);
+      expect((await tab.act({ kind: 'click', ref: boxes[0]?.ref ?? 'missing' })).ok).toBe(true);
+      const after = await tab.snapshot();
+      expect(after.title).toBe('Ticked');
+      await tab.close();
+    } finally {
+      await launcher.closeAll();
+    }
+  }, 60_000);
+
+  it('goes on with a page that is read while a picture on it is still loading', async () => {
+    const launcher = new ChromeLauncher();
+    try {
+      const tab = await ManagedTab.open(launcher, 'visitor');
+      const opening = Date.now();
+      await tab.act({ kind: 'navigate', url: `${base}/slow-picture` });
+      const link = (await tab.snapshot()).elements.find((element) => element.label === 'Again');
+      expect(Date.now() - opening).toBeLessThan(3_000);
+      const following = Date.now();
+      const outcome = await tab.act({ kind: 'click', ref: link?.ref ?? 'missing' });
+      expect(outcome).toMatchObject({ ok: true, navigated: true });
+      expect((await tab.snapshot()).url).toContain('?again');
+      expect(Date.now() - following).toBeLessThan(3_000);
+      await tab.close();
     } finally {
       await launcher.closeAll();
     }
