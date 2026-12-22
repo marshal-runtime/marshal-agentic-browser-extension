@@ -10,6 +10,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BrowserService } from '../src/capabilities.js';
 import { findChrome } from '../src/chrome/launcher.js';
+import { pointAtScript, type PointAtMark, type PointAtResult } from '../src/page/point-at.js';
 import { decodePng } from '../src/user/image.js';
 import { FakeDecider } from './helpers.js';
 
@@ -33,6 +34,9 @@ const PAGES: Record<string, string> = {
 <button onclick="document.getElementById('f').click()">Choose files</button><p id="n">none</p>`,
   '/one-input': `<!doctype html><title>One</title><input type="file" id="f" onchange="document.getElementById('n').textContent=this.files[0].name"><p id="n">none</p>`,
   '/single': `<!doctype html><title>Single</title><input type="file" id="f" style="display:none"><button onclick="document.getElementById('f').click()">Pick</button>`,
+  '/point': `<!doctype html><title>Point</title><style>body{margin:0}main{height:3000px}</style>
+<main><label>Phone <input id="phone"></label><p hidden>Pay now</p><button id="pay" onclick="document.title='Paid'"><span>Pay now</span></button>
+<p>The plan costs <b>12 dollars</b> a month and renews on Friday morning.</p></main><button id="end" aria-label="Close account">x</button>`,
   '/tall': `<!doctype html><title>Tall</title><meta name="viewport" content="width=device-width"><style>body{margin:0}div{height:1000px}</style>${Array.from({ length: 17 }, (_, i) => `<div style="background:rgb(${String(i * 15)},0,${String(255 - i * 15)})"></div>`).join('')}`,
 };
 
@@ -98,6 +102,49 @@ async function refOf(sessionId: string, label: RegExp): Promise<string> {
 
 const evaluate = async (sessionId: string, expression: string): Promise<unknown> =>
   (await call('browser.session.evaluate', { sessionId, expression }))['value'];
+
+describe.skipIf(!chrome.path)('point_at in a real Chrome', () => {
+  const point = async (sessionId: string, marks: readonly PointAtMark[]): Promise<PointAtResult> =>
+    (await evaluate(sessionId, pointAtScript(marks))) as PointAtResult;
+  const layers = 'document.querySelectorAll("html > div[aria-hidden]").length';
+
+  it('finds words, a control by its hidden name, and says what is not there', async () => {
+    const sessionId = await open('/point');
+    expect(
+      await point(sessionId, [{ text: 'pay  NOW', label: 'Here' }, { text: 'Phone' }]),
+    ).toEqual({
+      shown: ['pay  NOW', 'Phone'],
+      missing: [],
+    });
+    const missed = await point(sessionId, [{ text: 'Cancel plan' }]);
+    expect(missed).toMatchObject({ shown: [], missing: ['Cancel plan'] });
+    expect(missed.names).toContain('Pay now');
+    expect(await evaluate(sessionId, layers)).toBe(0);
+    await call('browser.session.close', { sessionId });
+  });
+
+  it('scrolls to what is off screen, and a new call replaces the last drawing', async () => {
+    const sessionId = await open('/point');
+    await point(sessionId, [{ text: 'Pay now', label: 'Here' }]);
+    await point(sessionId, [{ text: 'Close account', label: 'Here' }]);
+    expect(await evaluate(sessionId, 'scrollY > 1000')).toBe(true);
+    expect(await evaluate(sessionId, layers)).toBe(1);
+    await point(sessionId, []);
+    expect(await evaluate(sessionId, layers)).toBe(0);
+    await call('browser.session.close', { sessionId });
+  });
+
+  it('is not read as page text and lets clicks through', async () => {
+    const sessionId = await open('/point');
+    await point(sessionId, [{ text: 'Pay now', label: 'Press this one' }]);
+    const snap = await call('browser.session.snapshot', { sessionId });
+    expect(JSON.stringify(snap)).not.toContain('Press this one');
+    const ref = await refOf(sessionId, /Pay now/);
+    await call('browser.session.act', { sessionId, action: { kind: 'click', ref } });
+    expect(await evaluate(sessionId, 'document.title')).toBe('Paid');
+    await call('browser.session.close', { sessionId });
+  });
+});
 
 describe.skipIf(!chrome.path)('session operations in a real Chrome', () => {
   it('press: Enter in a field sends its form; Tab moves focus', async () => {

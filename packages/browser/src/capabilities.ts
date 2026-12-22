@@ -21,6 +21,7 @@ import { DecideError, hedgeStats, type Decider } from './engine/decider.js';
 import { describeElement } from './engine/offers.js';
 import { LiveTools, type Kind as LiveKind, type LiveTaskInput } from './live/live.js';
 import { markTextScript, type MarkTextResult } from './page/mark-text.js';
+import { pointAtScript, type PointAtResult } from './page/point-at.js';
 import { runTask, type EngineSettings, type TaskInput } from './engine/task.js';
 import { ScriptStore } from './engine/scripts.js';
 import { siteOf } from './engine/guards.js';
@@ -158,6 +159,14 @@ export class BrowserService {
         if (session.tab instanceof UserTab) return session.tab.markText(text);
         const out = await sessionOps.evaluate(session.tab, { expression: markTextScript(text) });
         return ((out['value'] ?? null) as MarkTextResult | null) ?? { found: false };
+      },
+      pointAt: async (id, marks) => {
+        const session = this.sessions.get(id);
+        const none = { shown: [], missing: marks.map(({ text }) => text) };
+        if (!session || session.tab.isClosed) return none;
+        if (session.tab instanceof UserTab) return session.tab.pointAt(marks);
+        const out = await sessionOps.evaluate(session.tab, { expression: pointAtScript(marks) });
+        return ((out['value'] ?? null) as PointAtResult | null) ?? none;
       },
     });
     this.sweeper = setInterval(() => {

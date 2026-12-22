@@ -13,6 +13,7 @@
  * `unsupported_on_backend` for each, as before.
  */
 import { markTextScript, type MarkTextResult } from '../page/mark-text.js';
+import { pointAtScript, type PointAtMark, type PointAtResult } from '../page/point-at.js';
 import { readFile, unlink } from 'node:fs/promises';
 import { isSecret } from '../engine/guards.js';
 import type {
@@ -518,6 +519,15 @@ export class UserTab implements Target {
       expression: markTextScript(text),
     });
     return answer.value ?? { found: false };
+  }
+
+  /** Draws boxes with a few words over the page with the fixed script of point-at.ts (browser.live's point_at). */
+  async pointAt(marks: readonly PointAtMark[]): Promise<PointAtResult> {
+    const answer = await this.call<{ value?: PointAtResult | null }>('browserbridge.pointAt', {
+      tabId: this.tabId,
+      expression: pointAtScript(marks),
+    });
+    return answer.value ?? { shown: [], missing: marks.map(({ text }) => text) };
   }
 
   async close(): Promise<void> {

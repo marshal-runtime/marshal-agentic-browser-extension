@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process';
 import fs from 'fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { PointAtMark, PointAtResult } from '../page/point-at.js';
 import { PRESS_KEYS } from '../target.js';
 
 const PAGE_TEXT_MAX = 3_000;
@@ -16,6 +17,8 @@ const ELEMENTS_MAX = 150;
 export interface LiveToolHost {
   invoke(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>>;
   markText(sessionId: string, text: string): Promise<{ found: boolean; selected?: string }>;
+  /** Draws over the page; an empty list clears it. */
+  pointAt(sessionId: string, marks: readonly PointAtMark[]): Promise<PointAtResult>;
   /**
    * Starts the browser.task engine on the session's own tab or window (`do` and `run`), as the caller of the tool:
    * its decisions go out with the caller's authority. Answers at once with the task id.
@@ -66,7 +69,7 @@ const INSTRUCTIONS = [
   'Act first, talk little: while working say at most a few words ("opening it", "done"). Never read the page aloud unless asked.',
   'Every tool answer holds the page as it now stands: its address, title, the elements you can use (each with a ref like e12) and the start of its text. Refs change after every action; use refs only from the latest answer. Call look only when you have no fresh page.',
   'Chain actions without waiting for the person when the next step is obvious (type then press Enter, open a result). Stop and ask only when the goal is unclear.',
-  'To show or grab text: select_text marks it on the page; copy puts it on their clipboard. When asked to copy something, copy the exact words from the page.',
+  'To show where something is: point_at draws a box and an arrow on it. To show or grab text: select_text marks it on the page; copy puts it on their clipboard. When asked to copy something, copy the exact words from the page.',
   'Report only what a tool answer confirms: if a tool answered ok:false, say it did not work.',
   'If an action fails because a ref is gone (the page moved), the answer already holds the fresh page: retry once with a ref from it, without asking.',
   'history searches the pages the person visited in their own Chrome; use it when they mention a page they saw before, then go_to its address.',
@@ -84,7 +87,7 @@ const DO_INSTRUCTIONS = [
   'do never types text written in the goal: every text to type goes in values as {name, text}, and the goal names it as the value, e.g. goal "fill the customer name with the value name and place the order", values [{"name": "name", "text": "Eval Tester"}].',
   'When the person says stop, wait or no while do is working, call stop at once.',
   'A site may have saved scripts (listed with the page as scripts): run calls one by name, which is faster than do. Use it only when its goal is what the person asked.',
-  'look gives the page as it stands (address, title, text) without acting. go_to opens an address; history searches the pages the person visited in their own Chrome; select_text marks text on the page; copy puts text on their clipboard.',
+  'look gives the page as it stands (address, title, text) without acting. go_to opens an address; history searches the pages the person visited in their own Chrome; point_at draws a box and an arrow on something to show the person where it is, and presses nothing; select_text marks text on the page; copy puts text on their clipboard.',
   'Report only what a tool answer confirms: if a tool answered ok:false or done:false, say it did not happen.',
   'Speak only plain spoken words: never say markup, tags, code or tool names.',
   'Never type passwords, codes or card numbers, and never pay or sign in for the person: ask them to do it.',
@@ -235,6 +238,30 @@ export const LIVE_TOOLS = [
     },
   },
   {
+    name: 'point_at',
+    description:
+      'Show the person where something is: draws a box around it with an arrow and a few words, on top of the page, and scrolls to it. It presses nothing. Up to 6 at once; a new call replaces the last one, and an empty list clears the page.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        marks: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              text: STR(
+                'The exact words of it as the page shows them: a button, a field label, a heading, a price.',
+              ),
+              label: STR('A few words to show beside it, in the language the person speaks.'),
+            },
+            required: ['text', 'label'],
+          },
+        },
+      },
+      required: ['marks'],
+    },
+  },
+  {
     name: 'copy',
     description:
       "Put text on the person's clipboard (they can paste it anywhere). Pass the exact text, usually words you read on the page.",
@@ -307,7 +334,15 @@ export const DO_TOOLS = [
   },
 ];
 
-const DO_BROWSER_EXTRAS = new Set(['go_to', 'back', 'scroll', 'select_text', 'copy', 'history']);
+const DO_BROWSER_EXTRAS = new Set([
+  'go_to',
+  'back',
+  'scroll',
+  'point_at',
+  'select_text',
+  'copy',
+  'history',
+]);
 const DO_APP_EXTRAS = new Set(['copy']);
 const DO_NAMES = new Set(['do', 'run', 'stop']);
 
@@ -377,6 +412,20 @@ function valuesOf(value: unknown): Record<string, string> {
     if (key.trim() && (typeof entry === 'string' || typeof entry === 'number'))
       out[key.trim()] = String(entry);
   return out;
+}
+
+const MARKS_MAX = 6;
+
+function marksOf(value: unknown): PointAtMark[] {
+  return (Array.isArray(value) ? (value as unknown[]) : [])
+    .flatMap((item) => {
+      if (typeof item !== 'object' || item === null) return [];
+      const mark = item as Record<string, unknown>;
+      const text = asText(mark['text']).trim().slice(0, 200);
+      const label = asText(mark['label']).trim().slice(0, 120);
+      return text ? [{ text, ...(label ? { label } : {}) }] : [];
+    })
+    .slice(0, MARKS_MAX);
 }
 
 /** The page as the model reads it: short, refs first. */
@@ -507,6 +556,7 @@ export class LiveTools {
   ): Promise<Record<string, unknown>> {
     const goal = asText(args['goal']).trim();
     if (!goal && !script) return { ok: false, error: 'goal is required' };
+    await this.clearMarks(sessionId);
     const previous = this.running.get(sessionId);
     if (previous) {
       this.running.delete(sessionId);
@@ -618,6 +668,7 @@ export class LiveTools {
   ): Promise<Record<string, unknown>> {
     if (name === 'copy') return copyToClipboard(asText(args['text']));
     if (name === 'select_text') return this.selectText(sessionId, asText(args['text']));
+    if (name === 'point_at') return this.pointAt(sessionId, marksOf(args['marks']));
     if (name === 'history') return searchHistory(asText(args['query']), Number(args['days'] ?? 30));
     if (name !== 'look') {
       const actions =
@@ -673,6 +724,32 @@ export class LiveTools {
       y: (Math.min(Math.max(py, 0), 1000) / 1000) * (height ?? 800),
     };
     return name === 'drag' ? [{ kind: 'drag', ref, to: point }] : [{ kind: 'click_at', ...point }];
+  }
+
+  /** Sessions with something drawn on their page. */
+  private readonly drawn = new Set<string>();
+
+  private async pointAt(
+    sessionId: string,
+    marks: readonly PointAtMark[],
+  ): Promise<Record<string, unknown>> {
+    const { shown, missing, names } = await this.host.pointAt(sessionId, marks);
+    if (shown.length) this.drawn.add(sessionId);
+    else this.drawn.delete(sessionId);
+    if (!missing.length) return { ok: true, shown };
+    return {
+      ok: false,
+      error: 'these words are not on the page',
+      shown,
+      missing,
+      next: 'Call again with the exact words of what you meant. These are names of controls in view.',
+      names: names ?? [],
+    };
+  }
+
+  /** Work on the page starts on a clean page; a drawing that cannot be cleared never holds the work up. */
+  private async clearMarks(sessionId: string): Promise<void> {
+    if (this.drawn.delete(sessionId)) await this.host.pointAt(sessionId, []).catch(() => undefined);
   }
 
   private async selectText(sessionId: string, text: string): Promise<Record<string, unknown>> {

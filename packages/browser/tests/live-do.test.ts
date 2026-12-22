@@ -9,14 +9,16 @@ interface Started {
 }
 
 /** A host whose tasks end only when the test (or cancelTask) ends them. */
-function host(): LiveToolHost & { started: Started[]; cancelled: string[] } {
+function host(): LiveToolHost & { started: Started[]; cancelled: string[]; drawn: string[][] } {
   const started: Started[] = [];
   const cancelled: string[] = [];
+  const drawn: string[][] = [];
   const results = new Map<string, Promise<Record<string, unknown>>>();
   const finishers = new Map<string, (result: Record<string, unknown>) => void>();
   return {
     started,
     cancelled,
+    drawn,
     invoke: () =>
       Promise.resolve({
         ok: true,
@@ -26,6 +28,16 @@ function host(): LiveToolHost & { started: Started[]; cancelled: string[] } {
         elements: [],
       }),
     markText: () => Promise.resolve({ found: false }),
+    pointAt: (_id, marks) => {
+      const texts = marks.map(({ text }) => text);
+      drawn.push(texts);
+      const missing = texts.filter((text) => text === 'Nowhere');
+      return Promise.resolve({
+        shown: texts.filter((text) => text !== 'Nowhere'),
+        missing,
+        ...(missing.length ? { names: ['Checkout'] } : {}),
+      });
+    },
     startTask: (input) => {
       const taskId = `t${String(started.length + 1)}`;
       results.set(
@@ -100,6 +112,48 @@ describe('Live tools: do and stop', () => {
     expect(stopped).toMatchObject({ ok: true });
     expect(fake.cancelled).toEqual(['t1']);
     expect(await running).toMatchObject({ status: 'cancelled' });
+  });
+});
+
+describe('Live tools: point_at', () => {
+  const marks = [{ text: 'Checkout', label: 'Press this' }];
+
+  it('is offered in both modes and draws what it was given', async () => {
+    const fake = host();
+    const tools = new LiveTools(fake, '/dev/null');
+    expect(names(tools.spec('browser'))).toContain('point_at');
+    expect(names(tools.spec('browser', { steps: true }))).toContain('point_at');
+    expect(names(tools.spec('app'))).not.toContain('point_at');
+    expect(await tools.run('s1', 'browser', 'point_at', { marks })).toMatchObject({
+      ok: true,
+      shown: ['Checkout'],
+    });
+  });
+
+  it('answers words that are not on the page with the names that are', async () => {
+    const tools = new LiveTools(host(), '/dev/null');
+    const answer = await tools.run('s1', 'browser', 'point_at', {
+      marks: [...marks, { text: 'Nowhere', label: 'Here' }],
+    });
+    expect(answer).toMatchObject({
+      ok: false,
+      shown: ['Checkout'],
+      missing: ['Nowhere'],
+      names: ['Checkout'],
+    });
+  });
+
+  it('clears the drawing once when work starts, and only when there is one', async () => {
+    const fake = host();
+    const tools = new LiveTools(fake, '/dev/null');
+    await tools.run('s1', 'browser', 'point_at', { marks });
+    for (const at of [0, 1]) {
+      const running = tools.run('s1', 'browser', 'do', { goal: 'check out', values: [] });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      fake.started[at]?.finish({ status: 'done', trace: [] });
+      await running;
+    }
+    expect(fake.drawn).toEqual([['Checkout'], []]);
   });
 });
 
