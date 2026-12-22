@@ -120,6 +120,11 @@ The goal triage, the plan questions and the early extract are not asked then. Th
 saved script fits (only when the start page has one), whether an `on: "auto"` goal needs the person's login, and where
 inside a picture to click or drop.
 
+Gemini often says its end in words instead of calling `finish`. The first such turn is put to the decision model: the
+`goal_met` question of the next section, on the whole page's text, with the answer and `want.data` extracted beside it. When
+the goal is met the task ends there (the trace has `goal_met` on that step); when it is not, or nobody could say, Gemini
+is told to go on.
+
 When @marshal/live is missing, cannot open a session or loses the line, the task goes on with the decision model from
 the page as it is, and the trace has a `driver` line saying why. `driver: "decisions"` in the configuration turns
 Gemini off. The next section is how a step works with the decision model.

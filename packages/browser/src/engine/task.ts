@@ -944,11 +944,15 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       for (const element of page.elements) shownAs.set(refOf(element), { element, page, offers });
       const shot = await markedShot(offers, refOf);
       const picture = shot?.value.mimeType === 'image/jpeg' ? { picture: shot.value.data } : {};
-      const asShown = {
-        ...page,
-        elements: page.elements.map((element) => ({ ...element, ref: refOf(element) })),
-      };
-      const shown = drivePage(asShown, full, sentText, values);
+      const shown = drivePage(
+        {
+          ...page,
+          elements: page.elements.map((element) => ({ ...element, ref: refOf(element) })),
+        },
+        full,
+        sentText,
+        values,
+      );
       const last = owed.at(-1);
       const message = last
         ? {
@@ -1040,8 +1044,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         const record = recorderFor('decide', undefined, page, 0);
         if (wordsInRow > 1 || halt) record('ok', words);
         else {
-          const state = `${driveGoal(input.goal, history, values)}\n${drivePage(asShown, full, null, values)}`;
-          const ended = await confirmEnd(page, state, shot?.value ?? null, (outcome, note) => {
+          const ended = await confirmEnd(page, full, shot?.value ?? null, (outcome, note) => {
             record(outcome, `${words}; ${note ?? ''}`);
           });
           if (ended) return ended;
@@ -1163,7 +1166,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
      */
     const confirmEnd = async (
       page: Snapshot,
-      state: string,
+      full: string,
       shot: Shot | null,
       record: Recorder,
     ): Promise<TaskResult | null> => {
@@ -1191,7 +1194,15 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       try {
         const output = await guard(() =>
           deps.decider.judge({
-            state,
+            state: promptOf(
+              input.goal,
+              { ...page, text: full },
+              values,
+              history,
+              null,
+              'screen',
+              RESULT_TEXT,
+            ),
             ...(shot
               ? { images: [{ url: `data:${shot.mimeType};base64,${shot.data}`, detail: 'auto' }] }
               : {}),
@@ -2383,6 +2394,7 @@ export function promptOf(
   history: readonly string[],
   previous?: { readonly url: string; readonly text: string } | null,
   order: 'screen' | 'reversed' = 'screen',
+  textMax = PROMPT_TEXT,
 ): string {
   const head = maskValues(
     `Goal: ${maskGoal(goal, values)}\nPage: ${snapshot.url} (${snapshot.title || 'no title'})\n` +
@@ -2403,7 +2415,7 @@ export function promptOf(
   const changed = previous ? pageChange(previous, snapshot) : null;
   const pageText = changed
     ? `Page text: the same page as the last decision. Its first lines (data):\n${maskValues(clip(snapshot.text, DIFF_HEAD), values)}\nWhat changed since the last decision, + new lines, - lines gone (data):\n${maskValues(changed, values)}\n`
-    : `Page text (data):\n${maskValues(clip(snapshot.text, PROMPT_TEXT), values)}\n`;
+    : `Page text (data):\n${maskValues(clip(snapshot.text, textMax), values)}\n`;
   const out = `${head}${typing}${pageText}Elements (data):\n`;
   // A field that now holds a supplied value says which one, by name: the model never sees the values, so without
   // this it cannot tell its own typing landed (live python.org run: "asyncio" in the box, then "need_value").
@@ -2417,7 +2429,7 @@ export function promptOf(
   for (const element of snapshot.elements) {
     const extra = listensFor(element);
     const line = `[${element.ref}] ${element.role || element.tag} "${maskValues(clip(element.label, 80), values)}"${holds(element)}${extra ? ` (${extra})` : ''}${element.offscreen ? ' (offscreen)' : ''}\n`;
-    if (length + line.length > PROMPT_MAX) break;
+    if (length + line.length > PROMPT_MAX - PROMPT_TEXT + textMax) break;
     length += line.length;
     lines.push(line);
   }
