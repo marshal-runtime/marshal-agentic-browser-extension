@@ -1,0 +1,391 @@
+/**
+ * Gemini Live as the one that chooses the steps (src/engine/driver.ts): its calls go through the same guards as a
+ * decided action, each on the page it was chosen from, and the decision model goes on when the line fails.
+ */
+import { describe, expect, it } from 'vitest';
+import { BrowserService } from '../src/capabilities.js';
+import type { RuntimeExecuteFn } from '../src/contracts.js';
+import {
+  createHostDriver,
+  type Drive,
+  type DriveMessage,
+  type Driver,
+  type DriveSetup,
+  type DriveTurn,
+} from '../src/engine/driver.js';
+import { fits } from '../src/engine/schema.js';
+import { runTask, type EngineDeps } from '../src/engine/task.js';
+import { el, FakeDecider, FakeTarget, page, saveShot } from './helpers.js';
+
+const URL = 'https://shop.example.com/products';
+const noSleep = (): Promise<void> => Promise.resolve();
+const PRICE = { type: 'object', properties: { price: { type: 'number' } }, required: ['price'] };
+
+type Call = readonly [name: string, args?: Record<string, unknown>];
+type Turn =
+  | readonly Call[]
+  | { readonly calls: readonly Call[]; readonly early: true }
+  | string
+  | Error;
+
+/** Answers each message with the next turn: calls, words, or a line that drops. */
+class FakeDrive implements Driver, Drive {
+  setup: DriveSetup | undefined;
+  readonly sent: DriveMessage[] = [];
+  closed = 0;
+  private ids = 0;
+  constructor(
+    private readonly turns: Turn[],
+    private readonly refuse?: Error,
+  ) {}
+  open(setup: DriveSetup): Promise<Drive> {
+    this.setup = setup;
+    return this.refuse ? Promise.reject(this.refuse) : Promise.resolve(this);
+  }
+  next(message: DriveMessage): Promise<DriveTurn> {
+    const turn = this.turns[this.sent.length];
+    this.sent.push(message);
+    if (turn === undefined) return Promise.reject(new Error('no more turns'));
+    if (turn instanceof Error) return Promise.reject(turn);
+    if (typeof turn === 'string') return Promise.resolve({ calls: [], said: turn });
+    const early = 'early' in turn;
+    const calls = early ? turn.calls : turn;
+    return Promise.resolve({
+      calls: calls.map(([name, args = {}]) => ({ id: `c${String((this.ids += 1))}`, name, args })),
+      ...(early ? { early } : {}),
+    });
+  }
+  close(): Promise<void> {
+    this.closed += 1;
+    return Promise.resolve();
+  }
+}
+
+const finish = (args: Record<string, unknown> = {}): Call => [
+  'finish',
+  { done: true, answer: 'It is done.', ...args },
+];
+const field = el('e1', {
+  kind: 'fill',
+  tag: 'input',
+  type: 'text',
+  role: 'textbox',
+  label: 'Name',
+});
+
+function run(
+  target: FakeTarget,
+  driver: FakeDrive,
+  input: Parameters<typeof runTask>[1],
+  extra: Partial<EngineDeps> & { decider?: FakeDecider } = {},
+): ReturnType<typeof runTask> {
+  return runTask(
+    {
+      target,
+      driver,
+      decider: new FakeDecider([{ choice: 'done', goalMet: 0.95 }]),
+      saveShot,
+      sleep: noSleep,
+      ...extra,
+    },
+    input,
+  );
+}
+
+describe('a task Gemini Live drives', () => {
+  it('sends the goal and the page, then the page as each result, and asks the decision model nothing', async () => {
+    const target = new FakeTarget([page(URL, [el('e1')]), page(`${URL}/1`, [el('e2')])]);
+    const drive = new FakeDrive([[['click', { ref: 'e1' }]], [finish({ data: { price: 42 } })]]);
+    const decider = new FakeDecider([{ choice: 'done' }]);
+    const result = await run(
+      target,
+      drive,
+      { goal: 'get the price', startUrl: URL, want: { data: PRICE } },
+      { decider },
+    );
+    expect(result).toMatchObject({ status: 'done', data: { price: 42 }, answer: 'It is done.' });
+    expect(result.stats).toMatchObject({ driver: 'gemini-4-live', steps: 1, decisions: 2 });
+    expect([decider.judged, decider.triaged, decider.extracted]).toEqual([[], [], []]);
+    expect(drive.sent[0]?.text).toContain('Goal: get the price');
+    expect(drive.sent[0]?.picture).toBe('AAAA');
+    expect(drive.sent[1]?.results).toHaveLength(1);
+    expect(drive.sent[1]?.results?.[0]).toMatchObject({
+      id: 'c1',
+      name: 'click',
+      result: { ok: true },
+      picture: 'AAAA',
+    });
+    expect(String(drive.sent[1]?.results?.[0]?.result['page'])).toContain(`${URL}/1`);
+    expect(result.trace.map(({ action, outcome }) => [action, outcome])).toEqual([
+      [`navigate ${URL}`, 'ok'],
+      ['click e1', 'ok'],
+      ['done', 'stop'],
+      ['read values', 'ok'],
+    ]);
+    await Promise.resolve();
+    expect(drive.closed).toBe(1);
+  });
+
+  it('extracts the data when what came with finish does not fit the schema', async () => {
+    const decider = new FakeDecider([{ choice: 'done' }]);
+    const drive = new FakeDrive([[finish({ data: { price: 'forty-two' } })]]);
+    const result = await run(
+      new FakeTarget([page(URL, [el('e1')])]),
+      drive,
+      { goal: 'get the price', want: { data: PRICE } },
+      { decider },
+    );
+    expect(result).toMatchObject({ status: 'done', data: { price: 42 } });
+    expect(decider.extracted).toHaveLength(1);
+  });
+
+  it('sends no picture without vision', async () => {
+    const drive = new FakeDrive([[['click', { ref: 'e1' }]], [finish()]]);
+    const target = new FakeTarget([page(URL, [el('e1')])]);
+    await run(target, drive, { goal: 'press it', vision: false });
+    expect(JSON.stringify(drive.sent)).not.toContain('picture');
+    expect(target.shots).toEqual([]);
+  });
+
+  it('types a value by its name and never shows it the text', async () => {
+    const filled = { ...field, value: 'Eval Tester' };
+    const target = new FakeTarget([
+      page(URL, [field]),
+      page(URL, [filled, el('e2', { label: 'Hello Eval Tester' })]),
+    ]);
+    const drive = new FakeDrive([
+      [['type', { ref: 'e1', value: 'name' }]],
+      [finish({ answer: 'Filled in ⟨value name⟩.' })],
+    ]);
+    const result = await run(target, drive, {
+      goal: 'fill in the value "name"',
+      values: { name: 'Eval Tester' },
+    });
+    expect(target.actions).toEqual([{ kind: 'type', ref: 'e1', text: 'Eval Tester' }]);
+    expect(JSON.stringify([drive.setup, drive.sent])).not.toContain('Eval Tester');
+    expect(JSON.stringify(drive.sent)).toContain('⟨value name⟩');
+    expect(result.answer).toBe('Filled in Eval Tester.');
+  });
+
+  it('refuses an element the page does not have, and says so', async () => {
+    const target = new FakeTarget([page(URL, [el('e1')])]);
+    const drive = new FakeDrive([[['click', { ref: 'e9' }]], [finish()]]);
+    expect((await run(target, drive, { goal: 'press it' })).status).toBe('done');
+    expect(target.actions).toEqual([]);
+    expect(drive.sent[1]?.results?.[0]?.result).toMatchObject({ ok: false });
+  });
+
+  it('asks again for an answer with its own thoughts in it', async () => {
+    const drive = new FakeDrive([
+      [finish({ answer: 'It costs<ctrl94>thought\nI will call finish.<ctrl95> 42.' })],
+      [finish({ answer: 'It costs 42.' })],
+    ]);
+    const target = new FakeTarget([page(URL, [el('e1')])]);
+    expect(await run(target, drive, { goal: 'get the price' })).toMatchObject({
+      status: 'done',
+      answer: 'It costs 42.',
+    });
+  });
+
+  it('stops at the same guards as a decided action', async () => {
+    const away = el('e1', { tag: 'a', role: 'link', href: 'https://elsewhere.example.org/' });
+    const target = new FakeTarget([page(URL, [away])]);
+    const result = await run(target, new FakeDrive([[['click', { ref: 'e1' }]]]), {
+      goal: 'open it',
+    });
+    expect(result).toMatchObject({ status: 'needs_owner', reason: 'owner_must_decide' });
+    expect(target.actions).toEqual([]);
+  });
+
+  it.each([
+    [['ask_owner', { why: 'Sign in first.' }], 'needs_owner', 'decision_needed', 'Sign in first.'],
+    [
+      ['need_value', { what: 'A phone number.' }],
+      'needs_input',
+      'value_not_supplied',
+      'A phone number.',
+    ],
+    [
+      ['finish', { done: false, answer: 'It is sold out.' }],
+      'blocked',
+      'no_progress_possible',
+      'It is sold out.',
+    ],
+  ] as const)('ends on %s', async (call, status, reason, answer) => {
+    const result = await run(new FakeTarget([page(URL, [el('e1')])]), new FakeDrive([[call]]), {
+      goal: 'buy it',
+    });
+    expect(result).toMatchObject({ status, reason, answer });
+  });
+});
+
+describe('several calls in one message', () => {
+  it('run in order, each on a fresh page', async () => {
+    const target = new FakeTarget([page(URL, [field, el('e2')])]);
+    const drive = new FakeDrive([
+      [
+        ['type', { ref: 'e1', value: 'name' }],
+        ['submit', { ref: 'e1' }],
+      ],
+      [finish()],
+    ]);
+    const result = await run(target, drive, { goal: 'fill in', values: { name: 'Ann Lee' } });
+    expect(target.actions.map(({ kind }) => kind)).toEqual(['type', 'submit']);
+    expect(drive.sent[1]?.results?.map(({ result: { ok } }) => ok)).toEqual([true, true]);
+    expect(result.stats.plannedActions).toBe(1);
+  });
+
+  it('are not done once one has opened another page', async () => {
+    const target = new FakeTarget([page(URL, [el('e1'), el('e2')])], () => ({
+      ok: true,
+      navigated: true,
+    }));
+    const drive = new FakeDrive([
+      [
+        ['click', { ref: 'e1' }],
+        ['click', { ref: 'e2' }],
+      ],
+      [finish()],
+    ]);
+    await run(target, drive, { goal: 'press them' });
+    expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);
+    expect(drive.sent[1]?.results?.map(({ result: { ok } }) => ok)).toEqual([true, false]);
+  });
+
+  it('do not end the task before the page they changed was read', async () => {
+    const drive = new FakeDrive([[['click', { ref: 'e1' }], finish()], [finish()]]);
+    const result = await run(new FakeTarget([page(URL, [el('e1')])]), drive, { goal: 'press it' });
+    expect(result.status).toBe('done');
+    expect(drive.sent).toHaveLength(2);
+  });
+
+  it('made before the page was read mean the element of the page before, not the ref', async () => {
+    const save = el('e2', { node: 'save', label: 'Save' });
+    const other = el('e2', { node: 'delete', label: 'Delete' });
+    const target = new FakeTarget([
+      page(URL, [el('e1'), save]),
+      page(`${URL}/1`, [el('e1'), other]),
+    ]);
+    const drive = new FakeDrive([
+      [['click', { ref: 'e1' }]],
+      { calls: [['click', { ref: 'e2' }]], early: true },
+      [finish()],
+    ]);
+    await run(target, drive, { goal: 'save it' });
+    expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);
+    expect(drive.sent[2]?.results?.[0]?.result).toMatchObject({ ok: false });
+  });
+});
+
+describe('when Gemini cannot drive', () => {
+  const decided = (): FakeDecider =>
+    new FakeDecider([{ choice: 'click e1' }, { choice: 'done', goalMet: 0.95 }]);
+
+  it.each([
+    ['the line cannot be opened', new FakeDrive([], new Error('not offered'))],
+    ['the line drops', new FakeDrive([new Error('the line dropped')])],
+    ['it only talks', new FakeDrive(['Let me see.', 'I think so.', 'Yes.'])],
+  ])('%s: the decision model goes on', async (_name, drive) => {
+    const target = new FakeTarget([page(URL, [el('e1')])]);
+    const result = await run(target, drive, { goal: 'press it' }, { decider: decided() });
+    expect(result.status).toBe('done');
+    expect(result.stats.driver).toBe('decisions');
+    expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);
+    expect(result.trace.filter(({ action }) => action === 'driver')).toHaveLength(1);
+  });
+
+  it('keeps what was done before the line dropped', async () => {
+    const target = new FakeTarget([page(URL, [el('e1'), el('e2')])]);
+    const decider = new FakeDecider([{ choice: 'done', goalMet: 0.95 }]);
+    const drive = new FakeDrive([[['click', { ref: 'e2' }]], new Error('the line dropped')]);
+    const result = await run(target, drive, { goal: 'press it' }, { decider });
+    expect(result.stats).toMatchObject({ driver: 'decisions', steps: 1 });
+    expect(decider.judged[0]?.state).toContain('click e2');
+  });
+
+  it('a cancel ends the task while it is choosing, and closes the line', async () => {
+    const controller = new AbortController();
+    const drive = new FakeDrive([]);
+    drive.next = () => {
+      controller.abort();
+      return new Promise(() => undefined);
+    };
+    const target = new FakeTarget([page(URL, [el('e1')])]);
+    const result = await run(target, drive, { goal: 'press it' }, { signal: controller.signal });
+    expect(result.status).toBe('cancelled');
+    expect(target.actions).toEqual([]);
+    expect(drive.closed).toBe(1);
+  });
+});
+
+describe('the drive through the host', () => {
+  it('opens, asks and closes as the caller, and turns a refusal into an error', async () => {
+    const asked: { target: string; input: unknown; caller: unknown }[] = [];
+    const execute: RuntimeExecuteFn = (request, context) => {
+      asked.push({ target: request.target, input: request.input, caller: context?.principal.id });
+      const output =
+        request.target === 'live.drive.next'
+          ? { ok: false, error: 'The line to the model dropped.', closed: true }
+          : { ok: true, driveId: 'd1' };
+      return Promise.resolve({ protocolVersion: '1.0.0', status: 'success', result: { output } });
+    };
+    const caller = { principal: { id: 'ann', kind: 'agent' } };
+    const drive = await createHostDriver(execute, caller).open({
+      instructions: 'drive',
+      tools: [],
+    });
+    await expect(drive.next({ text: 'go' })).rejects.toThrow('The line to the model dropped.');
+    await drive.close();
+    expect(asked).toEqual([
+      { target: 'live.drive.open', input: { instructions: 'drive', tools: [] }, caller: 'ann' },
+      { target: 'live.drive.next', input: { driveId: 'd1', text: 'go' }, caller: 'ann' },
+      { target: 'live.drive.close', input: { driveId: 'd1' }, caller: 'ann' },
+    ]);
+  });
+
+  it('is not asked for when the configuration says decisions', async () => {
+    const targets: string[] = [];
+    const service = new BrowserService(
+      () =>
+        ({
+          ...new FakeDecider([]),
+          probe: () => Promise.resolve({ available: false, detail: 'none' }),
+        }) as never,
+      { driver: 'decisions' },
+      undefined,
+      {},
+      (request) => {
+        targets.push(request.target);
+        return Promise.resolve({ protocolVersion: '1.0.0', status: 'not_found' });
+      },
+    );
+    const { output } = await service.invoke('browser.task', {
+      goal: 'open the shop',
+      on: 'managed',
+    });
+    expect(output).toMatchObject({ status: 'decisions_unavailable' });
+    expect(targets).toEqual([]);
+    await service.dispose();
+  });
+});
+
+describe('fits: the data against its schema', () => {
+  const list = { type: 'array', items: { type: 'string' }, minItems: 1 };
+  it.each([
+    [PRICE, { price: 1.5 }, true],
+    [PRICE, { price: '1.5' }, false],
+    [PRICE, {}, false],
+    [{ ...PRICE, additionalProperties: false }, { price: 1, extra: 1 }, false],
+    [{ type: ['string', 'null'] }, null, true],
+    [{ type: 'integer' }, 1.5, false],
+    [{ enum: ['a', 'b'] }, 'c', false],
+    [list, ['a'], true],
+    [list, [], false],
+    [{ anyOf: [{ type: 'number' }, list] }, ['a'], true],
+    // Nothing to check it by, or a rule this check does not know: the extract reads the page.
+    [{ type: 'object' }, {}, false],
+    [{ type: 'string', pattern: '^a' }, 'a', false],
+  ])('%j and %j: %s', (schema, value, expected) => {
+    expect(fits(schema, value)).toBe(expected);
+  });
+});

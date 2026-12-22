@@ -603,6 +603,7 @@ export class LiveTools {
       done: status === 'done',
       status,
       ...(reason ? { reason } : {}),
+      ...(result['answer'] ? { answer: asText(result['answer']) } : {}),
       ...(result['error'] ? { error: asText(result['error']) } : {}),
       next: NEXT_BY_REASON[reason] ?? NEXT_BY_STATUS[status] ?? NEXT_BY_STATUS['failed'],
       steps,

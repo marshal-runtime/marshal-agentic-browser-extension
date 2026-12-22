@@ -328,7 +328,7 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
     version: '0.1.0',
     title: 'Do a browser task',
     description:
-      'Gives a goal ("open X and get me Y") to a code loop: each step one marshal.models.decide call with a marked screenshot picks the action, code guards stop on off-site, sign-in-grant or payment links. Returns status done | needs_input | needs_owner | blocked | low_confidence | budget | decisions_unavailable | cancelled, the data/text/screenshot asked for in want, and a per-step trace.',
+      'Gives a goal ("open X and get me Y") to a code loop: Gemini Live (@marshal/live) picks each action from the page, or marshal.models.decide when it cannot (stats.driver says which); code guards stop on off-site, sign-in-grant or payment links. Returns status done | needs_input | needs_owner | blocked | low_confidence | budget | decisions_unavailable | cancelled, the data/text/screenshot asked for in want, and a per-step trace.',
     inputSchema: object(
       {
         goal: {
@@ -395,7 +395,7 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
         },
         vision: {
           type: 'boolean',
-          description: 'Attach the marked screenshot to each decision (default true).',
+          description: 'Attach the marked screenshot to each step (default true).',
         },
       },
       [],
@@ -438,6 +438,11 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
       reason: { type: 'string' },
       data: {},
       text: { type: 'string' },
+      answer: {
+        type: 'string',
+        description:
+          'The goal answered in a sentence, or what the task waits for (only when Gemini Live drove).',
+      },
       url: { type: 'string' },
       title: { type: 'string' },
       artifacts: { type: 'array' },

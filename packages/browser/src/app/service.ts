@@ -14,6 +14,7 @@ import { AppTarget, type AppIdentity, type AxCaller, type OcrCaller } from './ap
 import { OcrClient, resolveOcrHelperPath } from './ocr-client.js';
 import type { DecideQuestion } from '../contracts.js';
 import { DecideError, type Decider } from '../engine/decider.js';
+import type { Driver } from '../engine/driver.js';
 import { describeElement } from '../engine/offers.js';
 import { runTask, type EngineSettings, type TaskInput } from '../engine/task.js';
 import { speedSettings, type SpeedConfiguration } from '../engine/speed-settings.js';
@@ -430,6 +431,7 @@ export class AppService {
     decider: Decider,
     goal: string,
     signal?: AbortSignal,
+    driver?: Driver,
   ): Promise<Record<string, unknown>> {
     const existing = typeof args['sessionId'] === 'string' ? this.session(args['sessionId']) : null;
     const started = existing ?? (await this.start(args));
@@ -450,6 +452,7 @@ export class AppService {
         {
           target: session.target,
           decider,
+          ...(driver ? { driver } : {}),
           saveShot: (shot, label) => this.deps.save(shot, taskId, label),
           keepStepShots: configuration.keepStepShots === true,
           settings,

@@ -38,7 +38,7 @@ input). A kind or operation a backend cannot do answers `status: "unsupported_on
 
 `browser.task` stops with one of `done`, `needs_input`, `needs_owner`, `blocked`, `low_confidence`, `budget` or
 `decisions_unavailable`, with the trace (`{step, action, rung, ms, actMs, url, confidence, checks, note}`), stats and
-screenshot artifacts.
+screenshot artifacts. `stats.driver` says who chose the steps.
 
 ## Background tasks, live view and recording
 
@@ -104,6 +104,24 @@ and record run there too, but that path is not exercised by these tests.
   @marshal/hyperframes pins. Without one the call returns status `recorder_unavailable` before anything runs; a video
   is never silently missing. `browser.status` reports `recorder`.
 
+## Who chooses the steps
+
+Gemini Live does, through `live.drive.*` of @marshal/live (`src/engine/driver.ts`), on every backend. One Live session
+lasts the task and opens beside the start navigation. It gets the goal and the page (the whole page's text, the
+elements with their refs, and the marked screenshot where vision is allowed), answers with function calls, and every
+function result is the page as it is afterwards. A call names an offer of the snapshot it was chosen from and runs
+through the same guards as a decided action. Several calls in one message run in order, each re-found on a fresh page
+like a planned step; after one that fails, stops or opens another page the rest are answered "not done". `finish`
+carries the answer and `want.data`; data that does not fit the schema is dropped and extracted as in rung 2 below.
+
+The goal triage, the plan questions and the early extract are not asked then. The decision model is still asked which
+saved script fits (only when the start page has one), whether an `on: "auto"` goal needs the person's login, and where
+inside a picture to click or drop.
+
+When @marshal/live is missing, cannot open a session or loses the line, the task goes on with the decision model from
+the page as it is, and the trace has a `driver` line saying why. `driver: "decisions"` in the configuration turns
+Gemini off. The next section is how a step works with the decision model.
+
 ## How a step works
 
 1. **Rung 0 (code):** open `startUrl`, snapshot the page (elements get refs `e1..eN`), build the offered actions, take
@@ -131,7 +149,7 @@ and record run there too, but that path is not exercised by these tests.
    - A secret field is never offered, and no backend types into one, `browser.session.act` included; typed text comes
      only from `values`; the same action on an unchanged page three times, three failed actions, the step bound and
      the wall clock all stop.
-   - `browser.task` and `browser.ask` check the decide capability before they open anything.
+   - `browser.ask`, and `browser.task` without Gemini, check the decide capability before they open anything.
 4. **Rung 2:** when the goal is met and `want.data` is a JSON schema, one decide call with that schema (and the
    screenshot) extracts the data.
 
@@ -215,7 +233,7 @@ asked once; otherwise the goal is the instruction.
   question guards it.
 
 Models are reached only through the host's `marshal.models.decide` (marshal-sdk, or Marshal desktop when it offers
-it): the extension holds no provider URL, key or model name, and has no Jev dependency.
+it) and @marshal/live's `live.drive.*`: the extension holds no provider URL, key or model name, and has no Jev dependency.
 
 ## The managed backend
 
@@ -292,7 +310,7 @@ installing `@marshal/browser` alone is enough (no `@zygstinct/browser-bridge`):
   a value, so an empty one-time-code field is not seen as secret until #4 (which flags it) is merged and re-pinned.
   - Secret fields are never typed into or clicked, even by a direct `browser.session.act`.
   - `select` is refused: the bridge reports no options yet.
-- **Decisions are text-only** on this backend unless the `userVision` config is true (a per-call `vision` cannot turn
+- **Decisions and Gemini are text-only** on this backend unless the `userVision` config is true (a per-call `vision` cannot turn
   it on). Pictures of the person's pages do not go to the model provider by default.
 - **Screenshots:** marked screenshots are still made for the caller. The bridge's PNG is decoded, boxed and labelled in
   plain JS (zlib, bundled jpeg-js); nothing is drawn in the person's page. The bridge's file is removed after reading.
@@ -341,7 +359,7 @@ own Chrome). Marshal's permission is per capability, so the input does not chang
 
 ## Configuration
 
-`chromePath`, `profileRoot`, `headed`, `artifactDir`, `scriptsDir`, `minConfidence`, `maxSteps`, `wallMs`, `vision`,
+`chromePath`, `profileRoot`, `headed`, `artifactDir`, `driver`, `scriptsDir`, `minConfidence`, `maxSteps`, `wallMs`, `vision`,
 `keepStepShots`, `planLength`, `valuePointers`, `speculativeExtract`, `userVision`, `axHelperPath`, `ocrHelperPath`, `ffmpegPath`,
 `bridgePort`, `chromeExtensionDir`, `dexterUrl`, `dexterHome`, `pointerModel` (see `runtime-extension.json`).
 Without `chromePath`, Chrome comes from `MARSHAL_BROWSER_CHROME`, then `MARSHAL_SDK_CHROME` (the Chrome a marshal-sdk host
