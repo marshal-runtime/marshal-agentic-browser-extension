@@ -95,7 +95,7 @@ function run(
 describe('a task Gemini Live drives', () => {
   it('sends the goal and the page, then the page as each result, and asks the decision model nothing', async () => {
     const target = new FakeTarget([page(URL, [el('e1')]), page(`${URL}/1`, [el('e2')])]);
-    const drive = new FakeDrive([[['click', { ref: 'e1' }]], [finish({ data: { price: 42 } })]]);
+    const drive = new FakeDrive([[['click', { ref: 'p1e1' }]], [finish({ data: { price: 42 } })]]);
     const decider = new FakeDecider([{ choice: 'done' }]);
     const result = await run(
       target,
@@ -140,7 +140,7 @@ describe('a task Gemini Live drives', () => {
   });
 
   it('sends no picture without vision', async () => {
-    const drive = new FakeDrive([[['click', { ref: 'e1' }]], [finish()]]);
+    const drive = new FakeDrive([[['click', { ref: 'p1e1' }]], [finish()]]);
     const target = new FakeTarget([page(URL, [el('e1')])]);
     await run(target, drive, { goal: 'press it', vision: false });
     expect(JSON.stringify(drive.sent)).not.toContain('picture');
@@ -154,7 +154,7 @@ describe('a task Gemini Live drives', () => {
       page(URL, [filled, el('e2', { label: 'Hello Eval Tester' })]),
     ]);
     const drive = new FakeDrive([
-      [['type', { ref: 'e1', value: 'name' }]],
+      [['type', { ref: 'p1e1', value: 'name' }]],
       [finish({ answer: 'Filled in ⟨value name⟩.' })],
     ]);
     const result = await run(target, drive, {
@@ -169,7 +169,7 @@ describe('a task Gemini Live drives', () => {
 
   it('refuses an element the page does not have, and says so', async () => {
     const target = new FakeTarget([page(URL, [el('e1')])]);
-    const drive = new FakeDrive([[['click', { ref: 'e9' }]], [finish()]]);
+    const drive = new FakeDrive([[['click', { ref: 'p1e9' }]], [finish()]]);
     expect((await run(target, drive, { goal: 'press it' })).status).toBe('done');
     expect(target.actions).toEqual([]);
     expect(drive.sent[1]?.results?.[0]?.result).toMatchObject({ ok: false });
@@ -190,7 +190,7 @@ describe('a task Gemini Live drives', () => {
   it('stops at the same guards as a decided action', async () => {
     const away = el('e1', { tag: 'a', role: 'link', href: 'https://elsewhere.example.org/' });
     const target = new FakeTarget([page(URL, [away])]);
-    const result = await run(target, new FakeDrive([[['click', { ref: 'e1' }]]]), {
+    const result = await run(target, new FakeDrive([[['click', { ref: 'p1e1' }]]]), {
       goal: 'open it',
     });
     expect(result).toMatchObject({ status: 'needs_owner', reason: 'owner_must_decide' });
@@ -224,8 +224,8 @@ describe('several calls in one message', () => {
     const target = new FakeTarget([page(URL, [field, el('e2')])]);
     const drive = new FakeDrive([
       [
-        ['type', { ref: 'e1', value: 'name' }],
-        ['submit', { ref: 'e1' }],
+        ['type', { ref: 'p1e1', value: 'name' }],
+        ['submit', { ref: 'p1e1' }],
       ],
       [finish()],
     ]);
@@ -242,8 +242,8 @@ describe('several calls in one message', () => {
     }));
     const drive = new FakeDrive([
       [
-        ['click', { ref: 'e1' }],
-        ['click', { ref: 'e2' }],
+        ['click', { ref: 'p1e1' }],
+        ['click', { ref: 'p1e2' }],
       ],
       [finish()],
     ]);
@@ -253,7 +253,7 @@ describe('several calls in one message', () => {
   });
 
   it('do not end the task before the page they changed was read', async () => {
-    const drive = new FakeDrive([[['click', { ref: 'e1' }], finish()], [finish()]]);
+    const drive = new FakeDrive([[['click', { ref: 'p1e1' }], finish()], [finish()]]);
     const result = await run(new FakeTarget([page(URL, [el('e1')])]), drive, { goal: 'press it' });
     expect(result.status).toBe('done');
     expect(drive.sent).toHaveLength(2);
@@ -267,13 +267,86 @@ describe('several calls in one message', () => {
       page(`${URL}/1`, [el('e1'), other]),
     ]);
     const drive = new FakeDrive([
-      [['click', { ref: 'e1' }]],
-      { calls: [['click', { ref: 'e2' }]], early: true },
+      [['click', { ref: 'p1e1' }]],
+      { calls: [['click', { ref: 'p1e2' }]], early: true },
       [finish()],
     ]);
     await run(target, drive, { goal: 'save it' });
     expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);
     expect(drive.sent[2]?.results?.[0]?.result).toMatchObject({ ok: false });
+  });
+
+  it('with a ref of an earlier page mean its element, also when nothing says they came late', async () => {
+    const save = el('e2', { node: 'save', label: 'Save' });
+    const other = el('e2', { node: 'delete', label: 'Delete' });
+    const target = new FakeTarget([
+      page(URL, [el('e1'), save]),
+      page(`${URL}/1`, [el('e1'), other]),
+    ]);
+    const drive = new FakeDrive([
+      [['click', { ref: 'p1e1' }]],
+      [['click', { ref: 'p1e2' }]],
+      [finish()],
+    ]);
+    await run(target, drive, { goal: 'save it' });
+    expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);
+    expect(drive.sent[2]?.results?.[0]?.result).toMatchObject({ ok: false });
+    expect(String(drive.sent[2]?.results?.[0]?.result['page'])).toContain('p3e2 ');
+  });
+
+  it('do not finish the task, and are answered, when they came early', async () => {
+    const drive = new FakeDrive([
+      [['click', { ref: 'p1e1' }]],
+      { calls: [finish({ answer: 'Too soon.' })], early: true },
+      [finish({ answer: 'Read it.' })],
+    ]);
+    const target = new FakeTarget([page(URL, [el('e1')])]);
+    expect((await run(target, drive, { goal: 'press it' })).answer).toBe('Read it.');
+    expect(drive.sent[2]?.results?.[0]).toMatchObject({ id: 'c2', result: { ok: false } });
+  });
+
+  it('are not done when they were made before a failure was read', async () => {
+    const target = new FakeTarget([page(URL, [el('e1'), el('e2')])]);
+    const drive = new FakeDrive([
+      [['click', { ref: 'p1e9' }]],
+      { calls: [['click', { ref: 'p1e2' }]], early: true },
+      [['click', { ref: 'p3e1' }]],
+      [finish()],
+    ]);
+    await run(target, drive, { goal: 'press them' });
+    expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);
+  });
+});
+
+describe('the ref of an element', () => {
+  const keys = [el('e1', { label: '4' }), el('e2', { label: '5' })];
+
+  it('names its page in the text and in the picture', async () => {
+    const target = new FakeTarget([page(URL, keys)]);
+    const drive = new FakeDrive([[['click', { ref: 'e1' }]], [finish()]]);
+    await run(target, drive, { goal: 'press 4' });
+    expect(drive.sent[0]?.text).toContain('p1e1 ');
+    expect(target.shots[0]?.marks?.map(({ ref }) => ref)).toEqual(['p1e1', 'p1e2']);
+    expect(target.actions).toEqual([]);
+  });
+
+  it('is not used when the name beside it is another element', async () => {
+    const target = new FakeTarget([page(URL, keys)]);
+    const drive = new FakeDrive([
+      [['click', { element: '4', ref: 'p1e2' }]],
+      [['click', { element: '4', ref: 'p2e1' }]],
+      [finish()],
+    ]);
+    await run(target, drive, { goal: 'press 4' });
+    expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);
+    expect(drive.sent[1]?.results?.[0]?.result).toMatchObject({ ok: false });
+  });
+
+  it('is used when the name is only told in other words', async () => {
+    const target = new FakeTarget([page(URL, keys)]);
+    const drive = new FakeDrive([[['click', { element: 'the four', ref: 'p1e1' }]], [finish()]]);
+    await run(target, drive, { goal: 'press 4' });
+    expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);
   });
 });
 
@@ -297,7 +370,7 @@ describe('when Gemini cannot drive', () => {
   it('keeps what was done before the line dropped', async () => {
     const target = new FakeTarget([page(URL, [el('e1'), el('e2')])]);
     const decider = new FakeDecider([{ choice: 'done', goalMet: 0.95 }]);
-    const drive = new FakeDrive([[['click', { ref: 'e2' }]], new Error('the line dropped')]);
+    const drive = new FakeDrive([[['click', { ref: 'p1e2' }]], new Error('the line dropped')]);
     const result = await run(target, drive, { goal: 'press it' }, { decider });
     expect(result.stats).toMatchObject({ driver: 'decisions', steps: 1 });
     expect(decider.judged[0]?.state).toContain('click e2');

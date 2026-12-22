@@ -15,6 +15,7 @@ import {
   driveInstructions,
   drivePage,
   driveTools,
+  namesAnother,
   garbled,
   offerOf,
   type Drive,
@@ -857,6 +858,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     /** The page with every offered element boxed; null without vision or when the page cannot be captured. */
     const markedShot = async (
       offers: readonly Offer[],
+      refOf = ({ ref }: SnapshotElement): string => ref,
     ): Promise<{ value: Shot; ms: number } | null> => {
       if (!vision) return null;
       const marked = offers.flatMap((offer) =>
@@ -864,7 +866,12 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       );
       try {
         const taken = await timed(() =>
-          guard(() => deps.target.screenshot({ ...DECISION_SHOT, marks: unique(marked) })),
+          guard(() =>
+            deps.target.screenshot({
+              ...DECISION_SHOT,
+              marks: unique(marked).map((element) => ({ ...element, ref: refOf(element) })),
+            }),
+          ),
         );
         if (deps.keepStepShots) {
           const label = `step-${String(acted + 1)}`;
@@ -888,8 +895,19 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     let driveKnowsGoal = false;
     let sentText: string | null = null;
     let wordsInRow = 0;
-    /** The last page the drive has read: what its next calls are chosen from. */
-    let read: { page: Snapshot; offers: readonly Offer[] } | null = null;
+    let pagesShown = 0;
+    /**
+     * Every element the drive was shown, by the ref it was shown with. The ref names its page (p3e12), because a call may
+     * already be on its way when the next page goes out: "e12" would then mean another element.
+     */
+    const shownAs = new Map<
+      string,
+      {
+        readonly element: SnapshotElement;
+        readonly page: Snapshot;
+        readonly offers: readonly Offer[];
+      }
+    >();
 
     const driveLost = (why: string): void => {
       drive = null;
@@ -909,8 +927,9 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     /**
      * One turn of the drive: the page goes out (as the results of its last calls), the calls it answers with are taken in
      * order through execute(). A call that was not chosen from the page as it is now (one after the first, one made before
-     * this page was read) is re-found on it like a planned step (plan.ts); once one fails, stops or changes the page,
-     * the rest are answered "not done". Null: look again.
+     * this page was read, one with a ref of an earlier page) is re-found on it like a planned step (plan.ts); once one
+     * fails, stops or changes the page, the rest are answered "not done", also those made before the drive read of it.
+     * Null: look again.
      */
     const driveStep = async (
       line: Drive,
@@ -919,9 +938,20 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       snapMs: number,
     ): Promise<TaskResult | null> => {
       const full = await guard(() => deps.target.fullText().catch(() => page.text));
-      const shot = await markedShot(offers);
+      pagesShown += 1;
+      const refOf = ({ ref }: SnapshotElement): string => `p${String(pagesShown)}${ref}`;
+      for (const element of page.elements) shownAs.set(refOf(element), { element, page, offers });
+      const shot = await markedShot(offers, refOf);
       const picture = shot?.value.mimeType === 'image/jpeg' ? { picture: shot.value.data } : {};
-      const shown = drivePage(page, full, sentText, values);
+      const shown = drivePage(
+        {
+          ...page,
+          elements: page.elements.map((element) => ({ ...element, ref: refOf(element) })),
+        },
+        full,
+        sentText,
+        values,
+      );
       const last = owed.at(-1);
       const message = last
         ? {
@@ -936,6 +966,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
               : `${driveGoal(input.goal, history, values)}\n${shown}`,
             ...picture,
           };
+      const unreadFailure = owed.some(({ result }) => result['ok'] === false);
       owed = [];
       sentText = full;
       driveKnowsGoal = true;
@@ -1019,16 +1050,24 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       }
       wordsInRow = 0;
 
-      const chosenOn = turn.early && read ? read : { page, offers };
-      read = chosenOn;
-      const base = { url: chosenOn.page.url, structure: structureOf(chosenOn.page) };
+      if (!halt && turn.early && unreadFailure) halt = 'a call before it was not done';
       for (const [index, call] of turn.calls.entries()) {
         if (halt) {
           answer(call, { ok: false, error: `not done: ${halt}` });
           continue;
         }
         let at = page;
-        let offer = offerOf(call, chosenOn.offers);
+        const ref = typeof call.args['ref'] === 'string' ? call.args['ref'] : '';
+        const named = `${call.name}${ref ? ` ${ref}` : ''}`;
+        const chosen = shownAs.get(ref);
+        const slip = chosen && namesAnother(call, chosen.element, chosen.page, values);
+        let offer =
+          (ref && !chosen) || slip
+            ? undefined
+            : offerOf(
+                chosen ? { ...call, args: { ...call.args, ref: chosen.element.ref } } : call,
+                chosen?.offers ?? offers,
+              );
         if (index > 0) {
           if (expired()) return finish('budget', 'time_limit');
           if (acted >= settings.maxSteps) return finish('budget', 'step_limit');
@@ -1044,13 +1083,16 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
           snapshot = at;
           fillExpect(at);
         }
-        if (index > 0 || turn.early) {
-          const element = chosenOn.page.elements.find(({ ref }) => ref === call.args['ref']);
+        if (!slip && (index > 0 || turn.early || (chosen && chosen.page !== page))) {
           // Enter in a field is offered once the typing before it is done, so only the fresh page can offer it.
           const kind = offer?.kind ?? (call.name === 'submit' ? 'submit' : undefined);
           const found =
-            element && kind
-              ? relocate({ ...offer, action: call.name, kind, element, confidence: 1 }, at, base)
+            chosen && kind
+              ? relocate(
+                  { ...offer, action: call.name, kind, element: chosen.element, confidence: 1 },
+                  at,
+                  { url: chosen.page.url, structure: structureOf(chosen.page) },
+                )
               : { ok: false as const, why: 'it needs a look at the page first' };
           if (!found.ok) {
             halt = found.why;
@@ -1061,11 +1103,11 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
             (candidate) => candidate.action === found.action,
           );
         }
-        const ref = typeof call.args['ref'] === 'string' ? call.args['ref'] : '';
-        const named = `${call.name}${ref ? ` ${ref}` : ''}`;
         const record = recorderFor(offer?.action ?? named, offer, at, index);
         if (!offer) {
-          halt = `${named} is not possible on the page as it is now`;
+          halt = slip
+            ? `${ref} is not the element it names`
+            : `${named} is not possible on the page as it is now`;
           record('failed', halt);
           answer(call, { ok: false, error: halt });
           errors += 1;

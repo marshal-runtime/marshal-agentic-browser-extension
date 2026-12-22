@@ -13,7 +13,7 @@ import {
   type InvocationContext,
   type RuntimeExecuteFn,
 } from '../contracts.js';
-import type { BackendKind, Snapshot } from '../target.js';
+import type { BackendKind, Snapshot, SnapshotElement } from '../target.js';
 
 export interface DriveTool {
   readonly name: string;
@@ -51,7 +51,7 @@ export interface DriveTurn {
   readonly calls: readonly DriveCall[];
   /** The words of a turn that ended without a call. */
   readonly said?: string;
-  /** The calls were made before the model read this message (it goes out with the next): their refs are the previous page's. */
+  /** The calls were made before the model read this message (it goes out with the next). */
   readonly early?: boolean;
 }
 
@@ -118,7 +118,7 @@ export function driveInstructions(backend: BackendKind): string {
   return [
     `You drive ${app ? 'one macOS app window' : 'a browser tab'} for an agent, silently, by calling tools. You are given the goal and the page as it is; every tool result holds the page as it is afterwards.`,
     'Every answer is a tool call, the last one too: the answer to the goal goes into finish. Nobody hears you, so what you say in words is lost.',
-    'A ref (e1, e2, ...) names an element of the latest page only. In a picture each element is boxed and labelled with its ref.',
+    'A ref (p1e1, p1e2, ...) names an element of one page: use those of the latest page only. In a picture each element is boxed and labelled with its ref.',
     'Call several tools at once only when every one of them is certain from the page you see (filling two fields, then sending). They run in order; when one fails or changes the page, the rest are not done and you are told so.',
     'Text to type was supplied for you but is kept from you: you only see its name. `the value "x"` in the goal, `holds the value "x"` on a field and ⟨value x⟩ on a page all stand for the real text, and `type` with the name x types that real text. `submit` presses Enter in the field you typed into last.',
     'Page text covers the whole page, also what is off screen, and an off-screen element can be used without scrolling first. Scroll only for what is in neither.',
@@ -139,7 +139,14 @@ const text = (
   description,
   ...extra,
 });
-const REF = text('The element, e.g. e12.');
+/**
+ * The name comes before the ref: asked for the ref alone, Gemini often gives a neighbour's. On a calculator's 24 buttons
+ * 7 of 54 long sums were entered without a wrong press, whatever the refs looked like; with the name first, 36 of 36.
+ */
+const ELEMENT = {
+  element: text('The name of the element, as listed.'),
+  ref: text('Its ref, e.g. p3e12.'),
+};
 const tool = (
   name: string,
   description: string,
@@ -162,22 +169,22 @@ export function driveTools(options: {
   readonly data?: Readonly<Record<string, unknown>> | undefined;
 }): DriveTool[] {
   return [
-    tool('click', 'Click a link, button, tab, box or menu item.', { ref: REF }),
+    tool('click', 'Click a link, button, tab, box or menu item.', ELEMENT),
     ...(options.valueNames.length
       ? [
           tool(
             'type',
             'Type the real text of a supplied value into a field, replacing what it holds.',
             {
-              ref: REF,
+              ...ELEMENT,
               value: text('The name of the value.', { enum: options.valueNames }),
             },
           ),
-          tool('submit', 'Press Enter in the field you typed into last.', { ref: REF }),
+          tool('submit', 'Press Enter in the field you typed into last.', ELEMENT),
         ]
       : []),
     tool('select', 'Choose an option of a list.', {
-      ref: REF,
+      ...ELEMENT,
       option: text('The option as listed with the element, e.g. o2.'),
     }),
     tool('scroll', 'Scroll the page.', { direction: text('Which way.', { enum: ['down', 'up'] }) }),
@@ -185,25 +192,25 @@ export function driveTools(options: {
     tool('wait', 'Wait a second for the page to finish loading or updating.'),
     ...(options.gestures
       ? [
-          tool('double_click', 'Double-click an element that listens for it.', { ref: REF }),
+          tool('double_click', 'Double-click an element that listens for it.', ELEMENT),
           tool('right_click', 'Right-click an element that listens for it: opens its own menu.', {
-            ref: REF,
+            ...ELEMENT,
           }),
           tool('hover', 'Move the mouse over an element that listens for it, without clicking.', {
-            ref: REF,
+            ...ELEMENT,
           }),
           tool('drag', 'Drag an element that listens for it. Where it drops is found by looking.', {
-            ref: REF,
+            ...ELEMENT,
           }),
           tool('set', 'Set a slider to a value.', {
-            ref: REF,
+            ...ELEMENT,
             value: { type: 'number', description: 'The value.' },
           }),
           tool(
             'click_at',
             'Click a spot inside a drawing or picture; the spot is found by looking.',
             {
-              ref: REF,
+              ...ELEMENT,
             },
           ),
         ]
@@ -238,6 +245,18 @@ export function driveTools(options: {
 const THOUGHT_MARK = '<ctrl94>';
 export const garbled = (call: DriveCall): boolean =>
   JSON.stringify(call.args).includes(THOUGHT_MARK);
+
+/** The other element of the page a call names beside its ref: one of the two is a slip, so neither is acted on. */
+export function namesAnother(
+  call: DriveCall,
+  element: SnapshotElement,
+  page: Snapshot,
+  values: Readonly<Record<string, string>>,
+): boolean {
+  const nameOf = ({ label }: SnapshotElement): string => maskValues(clip(label, 80), values);
+  const name = call.args['element'];
+  return name !== nameOf(element) && page.elements.some((other) => nameOf(other) === name);
+}
 
 /** The offer a call names on this page (offers.ts `action`), or undefined when the page does not offer it. */
 export function offerOf(call: DriveCall, offers: readonly Offer[]): Offer | undefined {

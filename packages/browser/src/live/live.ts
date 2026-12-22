@@ -108,7 +108,11 @@ const STR = (
   description: string,
   extra: Record<string, unknown> = {},
 ): Record<string, unknown> => ({ type: 'STRING', description, ...extra });
-const REF = STR('The element ref from the latest page, e.g. e12.');
+/** The name before the ref, for the reason given in engine/driver.ts. */
+const ELEMENT = {
+  element: STR('The name of the element, as listed.'),
+  ref: STR('Its ref from the latest page, e.g. e12.'),
+};
 const PERMILLE = (axis: string): Record<string, unknown> => ({
   type: 'NUMBER',
   description: `${axis} on the visible page, 0 to 1000 (0 = ${axis === 'x' ? 'left' : 'top'} edge).`,
@@ -119,7 +123,7 @@ export const LIVE_TOOLS = [
   {
     name: 'click',
     description: 'Click an element.',
-    parameters: { type: 'OBJECT', properties: { ref: REF }, required: ['ref'] },
+    parameters: { type: 'OBJECT', properties: ELEMENT, required: ['element', 'ref'] },
   },
   {
     name: 'type',
@@ -128,11 +132,11 @@ export const LIVE_TOOLS = [
     parameters: {
       type: 'OBJECT',
       properties: {
-        ref: REF,
+        ...ELEMENT,
         text: STR('What to type.'),
         enter: { type: 'BOOLEAN', description: 'Press Enter after typing.' },
       },
-      required: ['ref', 'text'],
+      required: ['element', 'ref', 'text'],
     },
   },
   {
@@ -180,18 +184,18 @@ export const LIVE_TOOLS = [
   {
     name: 'double_click',
     description: 'Double-click an element (one that listens for double-click, e.g. to open a row).',
-    parameters: { type: 'OBJECT', properties: { ref: REF }, required: ['ref'] },
+    parameters: { type: 'OBJECT', properties: ELEMENT, required: ['element', 'ref'] },
   },
   {
     name: 'right_click',
     description: 'Right-click an element to open its own menu (one that listens for right-click).',
-    parameters: { type: 'OBJECT', properties: { ref: REF }, required: ['ref'] },
+    parameters: { type: 'OBJECT', properties: ELEMENT, required: ['element', 'ref'] },
   },
   {
     name: 'hover',
     description:
       'Move the mouse over an element without clicking, to open what shows on hover (a menu).',
-    parameters: { type: 'OBJECT', properties: { ref: REF }, required: ['ref'] },
+    parameters: { type: 'OBJECT', properties: ELEMENT, required: ['element', 'ref'] },
   },
   {
     name: 'drag',
@@ -200,12 +204,12 @@ export const LIVE_TOOLS = [
     parameters: {
       type: 'OBJECT',
       properties: {
-        ref: REF,
+        ...ELEMENT,
         to_ref: STR('The element to drop it on, if the place is an element.'),
         to_x: PERMILLE('x'),
         to_y: PERMILLE('y'),
       },
-      required: ['ref'],
+      required: ['element', 'ref'],
     },
   },
   {
@@ -213,8 +217,8 @@ export const LIVE_TOOLS = [
     description: 'Set a slider (an element with "slider now ...") to a number, with its own keys.',
     parameters: {
       type: 'OBJECT',
-      properties: { ref: REF, value: { type: 'NUMBER', description: 'The value to set.' } },
-      required: ['ref', 'value'],
+      properties: { ...ELEMENT, value: { type: 'NUMBER', description: 'The value to set.' } },
+      required: ['element', 'ref', 'value'],
     },
   },
   {
