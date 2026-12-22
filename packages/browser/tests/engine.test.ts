@@ -307,6 +307,31 @@ describe('stop reasons', () => {
     expect(bad.status).toBe('blocked');
   });
 
+  it('stops writing the same text into the same field over and over, also when the page changes each time', async () => {
+    const field = el('e1', {
+      kind: 'fill',
+      role: 'textbox',
+      label: 'New todo',
+      tag: 'input',
+      type: 'text',
+    });
+    const add = el('e2', { label: 'Add' });
+    // A list that grows by one with every entry: no page is like the one before.
+    const pages = Array.from({ length: 30 }, (_, count) =>
+      page(URL, [field, add], `todos ${'milk '.repeat(count)}`),
+    );
+    const target = new FakeTarget(pages);
+    const turns = Array.from({ length: 14 }, (_, turn) => ({
+      choice: turn % 2 ? 'click e2' : 'type e1 item',
+    }));
+    const result = await run(target, new FakeDecider(turns), {
+      goal: 'add the todo',
+      values: { item: 'milk' },
+    });
+    expect(result).toMatchObject({ status: 'blocked', reason: 'no_progress' });
+    expect(target.actions.filter(({ kind }) => kind === 'type')).toHaveLength(2);
+  });
+
   it('blocked after the same action on an unchanged page three times', async () => {
     const target = new FakeTarget([page(URL, [el('e1')])]);
     const result = await run(target, new FakeDecider([{ choice: 'click e1' }]), { goal: 'x y z' });

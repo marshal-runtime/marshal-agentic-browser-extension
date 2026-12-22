@@ -267,6 +267,9 @@ export interface EngineDeps {
 
 export type TaskPhase = 'navigating' | 'reading' | 'deciding' | 'acting' | 'waiting' | 'extracting';
 
+/** Writing the same value into the same field once more is a retry; after that it is a loop. */
+const SAME_TEXT_MAX = 2;
+
 /** Thrown inside the loop when the signal fires; runTask turns it into the `cancelled` status. */
 class Cancelled extends Error {
   constructor() {
@@ -609,6 +612,8 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     let missingRetried = false;
     let navigated = Boolean(input.startUrl);
     const repeats: string[] = [];
+    /** How often each value went into each field. On a list that grows with every entry the page is never "unchanged", so the check above lets this through. */
+    const written = new Map<string, number>();
     /** The previous decision expected the goal to be met at the next look (its plan's done_after, or goal_met). */
     let expectDone = false;
 
@@ -682,6 +687,14 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       if (repeats.length >= 3 && repeats.slice(-3).every((entry) => entry === key)) {
         record('stop', 'same action on an unchanged page three times');
         return { stop: await finish('blocked', 'no_progress') };
+      }
+      if (offer.kind === 'type') {
+        const same = JSON.stringify([offer.element?.role, offer.element?.label, offer.valueName]);
+        written.set(same, (written.get(same) ?? 0) + 1);
+        if ((written.get(same) ?? 0) > SAME_TEXT_MAX) {
+          record('stop', 'the same text in the same field again');
+          return { stop: await finish('blocked', 'no_progress') };
+        }
       }
       if (expired()) return { stop: await finish('budget', 'time_limit') };
       // The last point a cancel stops the task before it acts; a dispatched action runs to its end.
