@@ -63,6 +63,11 @@ import { CAPTURE_MAX_CSS, editsText, isPressChar, type PressChar } from '../targ
 const VIEWPORT = { width: 1280, height: 800 } as const;
 const NAVIGATION_TIMEOUT_MS = 20_000;
 /**
+ * A page read to its end is there to be used, though pictures, ads and trackers may hold its load event back for many
+ * seconds more. This is how long its last scripts get to finish before it counts as loaded.
+ */
+const READ_GRACE_MS = 400;
+/**
  * Settling after an action, by events instead of fixed sleeps (they cost 850 ms per click). An action is settled when
  * a navigation it started has loaded, no request it started (document, fetch, XHR, script) is still open, and the DOM
  * has not changed for QUIET_MS. A page that keeps changing (an animation, a ticker) is taken as it is after
@@ -234,6 +239,7 @@ export class ManagedTab implements Target {
   private pageMoves = 0;
   private loading = false;
   private readonly loadWaiters = new Set<() => void>();
+  private readTimer: ReturnType<typeof setTimeout> | undefined;
   /** Open requests that can change the page, by id, with when they started. */
   private readonly inflight = new Map<string, number>();
   private readonly snapshotNavigations = new WeakMap<Snapshot, number>();
@@ -348,6 +354,14 @@ export class ManagedTab implements Target {
       case 'Page.loadEventFired':
         this.stoppedLoading();
         return;
+      case 'Page.domContentEventFired': {
+        const { navigations } = this;
+        clearTimeout(this.readTimer);
+        this.readTimer = setTimeout(() => {
+          if (this.navigations === navigations) this.stoppedLoading();
+        }, READ_GRACE_MS);
+        return;
+      }
       case 'Network.requestWillBeSent': {
         if (typeof params['type'] === 'string' && PAGE_REQUESTS.has(params['type'])) {
           this.inflight.set(String(params['requestId']), Date.now());
@@ -1289,11 +1303,28 @@ export class ManagedTab implements Target {
     return { ok: true };
   }
 
+  /** The page being opened, once it has loaded or was read to its end READ_GRACE_MS ago. */
+  private arrival(): { readonly promise: Promise<unknown>; readonly cancel: () => void } {
+    const once = (method: string): ReturnType<CdpConnection['waitForEvent']> =>
+      this.cdp.waitForEvent(
+        (event) => event.sessionId === this.sessionId && event.method === method,
+        NAVIGATION_TIMEOUT_MS,
+      );
+    const loaded = once('Page.loadEventFired');
+    const read = once('Page.domContentEventFired');
+    const cancel = (): void => {
+      loaded.cancel();
+      read.cancel();
+    };
+    const promise = Promise.race([
+      loaded.promise,
+      read.promise.then(() => sleep(READ_GRACE_MS)),
+    ]).finally(cancel);
+    return { promise, cancel };
+  }
+
   private async reload(): Promise<ActOutcome> {
-    const loaded = this.cdp.waitForEvent(
-      (event) => event.sessionId === this.sessionId && event.method === 'Page.loadEventFired',
-      NAVIGATION_TIMEOUT_MS,
-    );
+    const loaded = this.arrival();
     await this.send('Page.reload', {});
     await loaded.promise;
     await this.domQuiet();
@@ -1374,10 +1405,7 @@ export class ManagedTab implements Target {
   }
 
   private async navigate(url: string): Promise<ActOutcome> {
-    const loaded = this.cdp.waitForEvent(
-      (event) => event.sessionId === this.sessionId && event.method === 'Page.loadEventFired',
-      NAVIGATION_TIMEOUT_MS,
-    );
+    const loaded = this.arrival();
     const answer = await this.send('Page.navigate', { url }, NAVIGATION_TIMEOUT_MS);
     if (typeof answer['errorText'] === 'string' && answer['errorText']) {
       loaded.cancel();
@@ -1700,6 +1728,7 @@ export class ManagedTab implements Target {
     await this.release();
     this.closed = true;
     this.offEvents();
+    clearTimeout(this.readTimer);
     this.dialogWaiters.clear();
     await this.hub?.dispose();
     if (this.cdp.closed) return;

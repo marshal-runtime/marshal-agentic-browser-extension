@@ -74,6 +74,9 @@ const LIST = `<!doctype html><html><head><title>List</title></head><body><ul>
 <li style="opacity:0"><input type="checkbox" style="opacity:0"><span>not shown</span></li>
 </ul></body></html>`;
 
+// Read in an instant, but its load event waits for a picture that takes 6 seconds.
+const SLOW_PICTURE = `<!doctype html><title>Slow picture</title><img src="/slow.png"><a href="/slow-picture?again">Again</a>`;
+
 let server: http.Server;
 /** Every path the fixture server was asked for, with its Host header. */
 const requests: string[] = [];
@@ -90,6 +93,11 @@ beforeAll(async () => {
       response.end(
         `<!doctype html><title>Docs</title><form action="http://localhost:${String(port)}/collect"><label>Search <input name="q" type="search"></label><button>Search</button></form>`,
       );
+    } else if (url.pathname === '/slow-picture') {
+      response.writeHead(200, { 'content-type': 'text/html' });
+      response.end(SLOW_PICTURE);
+    } else if (url.pathname === '/slow.png') {
+      setTimeout(() => response.end(), 6_000);
     } else if (url.pathname === '/list') {
       response.writeHead(200, { 'content-type': 'text/html' });
       response.end(LIST);
@@ -170,6 +178,25 @@ describe.skipIf(!chrome.path)('managed Chrome (real)', () => {
       expect((await tab.act({ kind: 'click', ref: boxes[0]?.ref ?? 'missing' })).ok).toBe(true);
       const after = await tab.snapshot();
       expect(after.title).toBe('Ticked');
+      await tab.close();
+    } finally {
+      await launcher.closeAll();
+    }
+  }, 60_000);
+
+  it('goes on with a page that is read while a picture on it is still loading', async () => {
+    const launcher = new ChromeLauncher();
+    try {
+      const tab = await ManagedTab.open(launcher, 'visitor');
+      const opening = Date.now();
+      await tab.act({ kind: 'navigate', url: `${base}/slow-picture` });
+      const link = (await tab.snapshot()).elements.find((element) => element.label === 'Again');
+      expect(Date.now() - opening).toBeLessThan(3_000);
+      const following = Date.now();
+      const outcome = await tab.act({ kind: 'click', ref: link?.ref ?? 'missing' });
+      expect(outcome).toMatchObject({ ok: true, navigated: true });
+      expect((await tab.snapshot()).url).toContain('?again');
+      expect(Date.now() - following).toBeLessThan(3_000);
       await tab.close();
     } finally {
       await launcher.closeAll();
