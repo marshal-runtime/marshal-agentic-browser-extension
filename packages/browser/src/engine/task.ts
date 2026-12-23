@@ -14,6 +14,7 @@ import {
   driveGoal,
   driveInstructions,
   drivePage,
+  shownText,
   driveTools,
   endSchema,
   namesAnother,
@@ -65,7 +66,8 @@ import {
   type PlannedStep,
   type PlanRead,
 } from './plan.js';
-import { extractRequest, speculate, type Speculation } from './speculate.js';
+import { ShownPages, type EarlierPages } from './shown.js';
+import { EARLIER_HEAD, extractRequest, speculate, type Speculation } from './speculate.js';
 import { triageStartPage } from './triage.js';
 import {
   numberText,
@@ -365,6 +367,23 @@ const GOAL_MET_INSTRUCTIONS =
 const CLAIM_INSTRUCTIONS =
   'Does the page as it is now itself show every fact of this claimed result? It is a claim to check, not evidence: a fact that is right but not on the page is not shown. Claimed result: ';
 /**
+ * The same three once the task read other pages before this one (shown.ts): a fact counts on the page that showed it, a
+ * state only on the page as it is now.
+ */
+const GOAL_MET_ACROSS =
+  'Do the pages of this task visibly satisfy the WHOLE goal (each piece of information the goal asks for is on the page as it is now or on an earlier page, and the state it asks for is reached on the page as it is now)?';
+const CLAIM_ACROSS =
+  'Is every fact of this claimed result shown by the page as it is now, or, when it is a fact about an earlier page, by that earlier page? It is a claim to check, not evidence: a fact that is right but on no page is not shown, and an earlier page does not show how things are now. Claimed result: ';
+const emptyAcross = (field: string): string =>
+  `Does the page as it is now, or an earlier page of this task, show the value of "${field}" that the goal's result has a field for?`;
+/**
+ * Asked with what this very page no longer shows. No wording of the goal question told "the result the display shows",
+ * since cleared (0.88), from a sum the goal has read before clearing (0.97); this one did (0.81 and up, 0.70 and down).
+ */
+const AT_THE_END_INSTRUCTIONS =
+  'Does the goal ask for what the page shows when the task ends, so that something the page showed before and no longer shows is not an answer?';
+const AT_THE_END_THRESHOLD = 0.75;
+/**
  * Asked for each field a result leaves empty: an extract at times gives up with blanks, and a field can be rightly empty.
  * Within the claim itself a rightly empty field made it look wrong (0.00).
  */
@@ -424,6 +443,14 @@ const ORDERED_RUN_QUESTION =
 
 /** When a pointer gesture is over: at the button release, or when the mouse model says the result shows. */
 export type PointerEnd = 'release' | 'status';
+
+/** What askPage is to settle. */
+interface PageQuestions {
+  readonly goal?: true | undefined;
+  readonly result?: { readonly answer?: unknown; readonly data?: unknown };
+  /** Only the empty fields of the result. */
+  readonly emptyOnly?: true;
+}
 
 /** A result read off the page or handed over by a drive. */
 interface EndRead {
@@ -923,6 +950,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     let owed: DriveResult[] = [];
     let driveKnowsGoal = false;
     let sentText: string | null = null;
+    const shownPages = new ShownPages();
     let wordsInRow = 0;
     /** Gemini at times asks for the very value it was given: the first time it is told which ones it has. */
     let toldOfValues = false;
@@ -1001,6 +1029,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       const unreadFailure = owed.some(({ result }) => result['ok'] === false);
       owed = [];
       sentText = full;
+      shownPages.add(page, shownText(page, full));
       driveKnowsGoal = true;
       phase('deciding');
       const began = now();
@@ -1216,10 +1245,45 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
           vision,
           resultText: RESULT_TEXT,
           values,
+          earlier: shownPages.before(page.url, values, true).text,
         },
         page,
         signature(page),
       );
+    };
+
+    /**
+     * The questions that end a task (askPage) with what the earlier pages showed. What this very page no longer shows
+     * is left out at first, and counts only when the goal does not ask for what the page shows at the end.
+     */
+    const askEnd = async (
+      page: Snapshot,
+      full: string,
+      shot: Shot | null,
+      about: PageQuestions,
+    ): ReturnType<typeof askPage> => {
+      const asIs = await askPage(page, full, shot, {
+        ...about,
+        earlier: shownPages.before(page.url, values, false),
+      });
+      const data = about.result?.data;
+      const blank = data !== undefined && emptyFields(input.want?.data, data).length > 0;
+      if (asIs.met === null || (asIs.met && !blank) || !shownPages.changed(page.url)) return asIs;
+      const before = await askPage(page, full, shot, {
+        ...about,
+        ...(asIs.met ? { goal: undefined, emptyOnly: true } : {}),
+        earlier: shownPages.before(page.url, values, true),
+        changed: true,
+      });
+      return {
+        met:
+          before.met === null
+            ? asIs.met
+            : asIs.met
+              ? before.met || before.atTheEnd === true
+              : before.met && !before.atTheEnd,
+        said: `${asIs.said}; with what the page no longer shows: ${before.said}`,
+      };
     };
 
     /**
@@ -1245,7 +1309,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       phase('deciding');
       if (input.want?.data ? end.data === undefined : !hasValue(end.answer))
         return { end, met: false, said: 'the extract gave no result' };
-      return { end, ...(await askPage(page, full, shot, { result: end })) };
+      return { end, ...(await askEnd(page, full, shot, { result: end })) };
     };
 
     /**
@@ -1260,7 +1324,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       record: Recorder,
     ): Promise<TaskResult | null> => {
       const reading = readBeside(page);
-      const goal = await askPage(page, full, shot, { goal: true });
+      const goal = await askEnd(page, full, shot, { goal: true });
       const read = goal.met ? await readEnd(reading, page, full, shot) : null;
       const said = read ? `${goal.said}; ${read.said}` : goal.said;
       const moved = deps.target.changedSince?.(page) === true;
@@ -1302,7 +1366,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       const reading = wanted && fitting === undefined ? readBeside(page) : null;
       const answer = call.args['answer'];
       const said = answerOf(answer);
-      let asked = await askPage(page, full, shot, {
+      let asked = await askEnd(page, full, shot, {
         goal: true,
         result: { answer, data: fitting },
       });
@@ -2107,14 +2171,16 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     page: Snapshot,
     full: string,
     shot: Shot | null,
-    about: {
-      readonly goal?: true;
-      readonly result?: { readonly answer?: unknown; readonly data?: unknown };
-      /** Only the empty fields of the result. */
-      readonly emptyOnly?: true;
-    },
-  ): Promise<{ readonly met: boolean | null; readonly said: string }> {
-    const { goal, result } = about;
+    about: PageQuestions & { readonly earlier?: EarlierPages; readonly changed?: true },
+  ): Promise<{
+    readonly met: boolean | null;
+    readonly said: string;
+    /** Asked with `changed`: the goal wants what the page shows at the end. */
+    readonly atTheEnd?: boolean;
+  }> {
+    const { goal, result, changed } = about;
+    const earlier = about.earlier?.text ?? '';
+    const dropped = about.earlier?.dropped ?? '';
     const empty =
       result?.data === undefined
         ? []
@@ -2136,15 +2202,18 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     try {
       const output = await guard(() =>
         deps.decider.judge({
-          state: promptOf(
-            input.goal,
-            { ...page, text: full },
-            values,
-            history,
-            null,
-            'screen',
-            RESULT_TEXT,
-          ),
+          state:
+            promptOf(
+              input.goal,
+              { ...page, text: full },
+              values,
+              history,
+              null,
+              'screen',
+              RESULT_TEXT,
+            ) +
+            (earlier && `\n${EARLIER_HEAD}\n${earlier}`) +
+            (dropped && `\n(Left out for length: ${dropped})`),
           ...(shot
             ? { images: [{ url: `data:${shot.mimeType};base64,${shot.data}`, detail: 'auto' }] }
             : {}),
@@ -2152,16 +2221,27 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
             ...(goal && {
               goal_met: {
                 type: 'predicate',
-                instructions: deps.instructions?.goalMet ?? GOAL_MET_INSTRUCTIONS,
+                instructions: earlier
+                  ? GOAL_MET_ACROSS
+                  : (deps.instructions?.goalMet ?? GOAL_MET_INSTRUCTIONS),
               },
             }),
+            ...(changed && {
+              at_the_end: { type: 'predicate', instructions: AT_THE_END_INSTRUCTIONS },
+            }),
             ...(claim !== undefined && {
-              claim_shown: { type: 'predicate', instructions: CLAIM_INSTRUCTIONS + claim },
+              claim_shown: {
+                type: 'predicate',
+                instructions: (earlier ? CLAIM_ACROSS : CLAIM_INSTRUCTIONS) + claim,
+              },
             }),
             ...Object.fromEntries(
               empty.map((field, index) => [
                 `empty_${String(index + 1)}`,
-                { type: 'predicate' as const, instructions: emptyInstructions(field) },
+                {
+                  type: 'predicate' as const,
+                  instructions: (earlier ? emptyAcross : emptyInstructions)(field),
+                },
               ]),
             ),
           },
@@ -2188,7 +2268,13 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         met &&= shown < SHOWN_THRESHOLD;
         said.push(`${field} is empty, on the page ${shown.toFixed(2)}`);
       }
-      return { met, said: `${said.join(', ')} from the decision model in ${String(ms)} ms` };
+      const end = probability(output.answers['at_the_end']);
+      if (changed) said.push(`asks for the end ${end.toFixed(2)}`);
+      return {
+        met,
+        said: `${said.join(', ')} from the decision model in ${String(ms)} ms${dropped ? ` (earlier pages left out: ${dropped})` : ''}`,
+        ...(changed ? { atTheEnd: end >= AT_THE_END_THRESHOLD } : {}),
+      };
     } catch (error) {
       if (error instanceof Cancelled) throw error;
       return {

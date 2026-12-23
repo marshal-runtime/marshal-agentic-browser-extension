@@ -83,6 +83,8 @@ export interface Turn {
   readonly claimShown?: number;
   /** Whether the page shows what a result leaves empty (default: it does not). */
   readonly emptyShown?: number;
+  /** Whether the goal asks for what the page shows at the end (default: no). */
+  readonly atTheEnd?: number;
   readonly needsOwner?: number;
   readonly pageReady?: number;
   readonly probabilities?: Record<string, number>;
@@ -135,7 +137,7 @@ function chainAnswers(
 const resultAnswers = (input: DecideMultiInput, turn: Turn): Record<string, DecideAnswer> =>
   Object.fromEntries(
     Object.keys(input.questions).flatMap((key) =>
-      key === 'claim_shown' || key.startsWith('empty_')
+      key === 'claim_shown' || key === 'at_the_end' || key.startsWith('empty_')
         ? [
             [
               key,
@@ -144,7 +146,9 @@ const resultAnswers = (input: DecideMultiInput, turn: Turn): Record<string, Deci
                 probability:
                   key === 'claim_shown'
                     ? (turn.claimShown ?? turn.goalMet ?? 0.05)
-                    : (turn.emptyShown ?? 0.05),
+                    : key === 'at_the_end'
+                      ? (turn.atTheEnd ?? 0.05)
+                      : (turn.emptyShown ?? 0.05),
               },
             ],
           ]

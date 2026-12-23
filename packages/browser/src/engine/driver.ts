@@ -290,6 +290,12 @@ export function offerOf(call: DriveCall, offers: readonly Offer[]): Offer | unde
 const PAGE_TEXT = 20_000;
 const ELEMENTS_TEXT = 12_000;
 
+/** The page's text as a drive reads it: a long page is cut, with what is on screen after it. */
+export const shownText = (page: Snapshot, full: string): string =>
+  full.length > PAGE_TEXT
+    ? `${full.slice(0, PAGE_TEXT)}\n(cut here) On screen now:\n${page.text}`
+    : full;
+
 /**
  * The page as a drive reads it: address, the text of the whole page (once, until it changes) and the elements with
  * their refs. Caller values read as ⟨value name⟩, as everywhere a model reads the page.
@@ -311,10 +317,7 @@ export function drivePage(
     if (length > ELEMENTS_TEXT) break;
     lines.push(line);
   }
-  const body =
-    full === sent
-      ? 'Page text: as before.'
-      : `Page text:\n${full.slice(0, PAGE_TEXT)}${full.length > PAGE_TEXT ? `\n(cut here) On screen now:\n${page.text}` : ''}`;
+  const body = full === sent ? 'Page text: as before.' : `Page text:\n${shownText(page, full)}`;
   return [
     maskValues(`Page: ${page.url} (${page.title || 'no title'})\n${body}`, values),
     page.canScrollDown ? 'There is more below.' : '',
