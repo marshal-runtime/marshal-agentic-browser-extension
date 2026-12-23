@@ -14,6 +14,7 @@ import {
   type InvocationContext,
   type RuntimeExecuteFn,
 } from '../contracts.js';
+import { asAsked, strictSchema } from './schema.js';
 
 /**
  * A failed decide call. `unavailable` codes stop a task with `decisions_unavailable`. So does any failure of the host
@@ -185,7 +186,9 @@ export function createHostDecider(execute: RuntimeExecuteFn, context?: Invocatio
       return output as unknown as DecideMultiOutput;
     },
     async extract(input) {
-      return (await call(input)) as unknown as DecideSchemaOutput;
+      const schema = strictSchema(input.schema);
+      const output = (await call({ ...input, schema })) as unknown as DecideSchemaOutput;
+      return { ...output, choice: asAsked(input.schema, output.choice) };
     },
     async probe() {
       const response = await execute(

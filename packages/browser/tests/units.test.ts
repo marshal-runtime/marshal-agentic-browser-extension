@@ -220,6 +220,55 @@ describe('createHostDecider', () => {
     expect(calls[0]?.[1]).toBe(context);
   });
 
+  it('sends an ordinary schema closed, and leaves out what an optional field has no value for', async () => {
+    const sent: unknown[] = [];
+    const decider = createHostDecider(async (request) => {
+      sent.push((request as { input: { schema: unknown } }).input.schema);
+      return ok({
+        success: true,
+        choice: { height: '330 m', architect: null, rooms: [{ name: 'top', area: null }] },
+      });
+    });
+    const schema = {
+      type: 'object',
+      properties: {
+        height: { type: 'string', format: 'uri', description: 'How high.' },
+        architect: { type: 'string' },
+        rooms: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: { name: { type: 'string' }, area: { type: ['number', 'null'] } },
+          },
+        },
+      },
+      required: ['height', 'rooms'],
+    };
+    const out = await decider.extract({ question: 'q', schema, context: 'c' });
+    expect(sent[0]).toEqual({
+      type: 'object',
+      properties: {
+        height: { type: 'string', description: 'How high. Format: uri.' },
+        architect: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+        rooms: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              name: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+              area: { type: ['number', 'null'] },
+            },
+            required: ['name', 'area'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['height', 'architect', 'rooms'],
+      additionalProperties: false,
+    });
+    expect(out.choice).toEqual({ height: '330 m', rooms: [{ name: 'top', area: null }] });
+  });
+
   it('maps a missing capability and a service failure to typed errors', async () => {
     const missing = createHostDecider(async () => ({
       protocolVersion: '1.0.0',

@@ -79,6 +79,59 @@ export function fits(schema: unknown, value: unknown): boolean {
   });
 }
 
+/**
+ * The schema as strict structured output takes it: every object closed, every field required, and a field the caller
+ * left optional may be null instead (asAsked takes it out again). A caller writes an ordinary JSON schema; sent as it
+ * is, the model refuses it. An object whose fields it does not name has no strict form and stays as it is.
+ */
+export function strictSchema(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(strictSchema);
+  if (!isObject(schema)) return schema;
+  const { format, ...rest } = schema;
+  const strict: Record<string, unknown> = { ...rest };
+  // Only some formats are taken; in the description every one is read.
+  if (typeof format === 'string')
+    strict['description'] = [rest['description'], `Format: ${format}.`].filter(Boolean).join(' ');
+  for (const key of ['items', 'anyOf']) if (key in rest) strict[key] = strictSchema(rest[key]);
+  const { properties, additionalProperties: more } = rest;
+  if (!isObject(properties) || isObject(more)) return strict;
+  const required = listed(rest['required'] ?? []);
+  strict['properties'] = Object.fromEntries(
+    Object.entries(properties).map(([name, inner]) => {
+      const field = strictSchema(inner);
+      const open = required.includes(name) || fits(inner, null);
+      return [name, open ? field : { anyOf: [field, { type: 'null' }] }];
+    }),
+  );
+  strict['required'] = Object.keys(properties);
+  strict['additionalProperties'] = false;
+  return strict;
+}
+
+/** An answer to strictSchema(schema) as the caller's own schema has it: an optional field without a value is left out. */
+export function asAsked(schema: unknown, value: unknown): unknown {
+  if (!isObject(schema)) return value;
+  if (Array.isArray(schema['anyOf'])) {
+    const options = schema['anyOf'].map((option: unknown) => ({
+      option,
+      read: asAsked(option, value),
+    }));
+    return options.find(({ option, read }) => fits(option, read))?.read ?? value;
+  }
+  if (Array.isArray(value)) return value.map((item) => asAsked(schema['items'], item));
+  const { properties } = schema;
+  if (!isObject(value) || !isObject(properties)) return value;
+  const required = listed(schema['required'] ?? []);
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(
+        ([name, inner]) =>
+          inner !== null || required.includes(name) || fits(properties[name], null),
+      )
+      .map(([name, inner]) => [name, asAsked(properties[name], inner)]),
+  );
+}
+
 /** Whether there is anything in it: null, blank text, and lists and objects of only such hold nothing (0 and false do). */
 export function hasValue(value: unknown): boolean {
   if (value === null || value === undefined) return false;

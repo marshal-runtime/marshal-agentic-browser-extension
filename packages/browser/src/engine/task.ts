@@ -1299,16 +1299,20 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     ): Promise<{ readonly end: EndRead; readonly met: boolean | null; readonly said: string }> => {
       phase('extracting');
       const began = now();
+      let failed = '';
       const read = await guard(() =>
         reading.result.then(
           ({ choice }) => choice as { answer?: unknown; data?: unknown } | null,
-          () => null,
+          (error: unknown) => {
+            failed = ` (${clip(error instanceof Error ? error.message : String(error), 200)})`;
+            return null;
+          },
         ),
       );
       const end = { data: read?.data, answer: answer ?? read?.answer, extractMs: now() - began };
       phase('deciding');
       if (input.want?.data ? end.data === undefined : !hasValue(end.answer))
-        return { end, met: false, said: 'the extract gave no result' };
+        return { end, met: false, said: `the extract gave no result${failed}` };
       return { end, ...(await askEnd(page, full, shot, { result: end })) };
     };
 
