@@ -1,6 +1,6 @@
 {
   "name": "@marshal/browser",
-  "version": "0.5.1-live.42",
+  "version": "0.5.1-live.43",
   "description": "One browser layer for agents: a Chrome it starts (agent / visitor / offline profiles), a step engine that Gemini Live drives (marshal.models.decide when it cannot), and browser.task / ask / session.* capabilities.",
   "private": true,
   "type": "commonjs",
