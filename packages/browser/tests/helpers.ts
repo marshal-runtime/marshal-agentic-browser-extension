@@ -81,6 +81,8 @@ export interface Turn {
   readonly goalMet?: number;
   /** Whether the page shows what came with `finish` (default: as goalMet). */
   readonly claimShown?: number;
+  /** Whether the page shows what a result leaves empty (default: it does not). */
+  readonly emptyShown?: number;
   readonly needsOwner?: number;
   readonly pageReady?: number;
   readonly probabilities?: Record<string, number>;
@@ -130,11 +132,33 @@ function chainAnswers(
 }
 
 /** A scripted decide service: each judge() answers the next turn (the last one repeats) and records its input. */
+const resultAnswers = (input: DecideMultiInput, turn: Turn): Record<string, DecideAnswer> =>
+  Object.fromEntries(
+    Object.keys(input.questions).flatMap((key) =>
+      key === 'claim_shown' || key.startsWith('empty_')
+        ? [
+            [
+              key,
+              {
+                type: 'predicate' as const,
+                probability:
+                  key === 'claim_shown'
+                    ? (turn.claimShown ?? turn.goalMet ?? 0.05)
+                    : (turn.emptyShown ?? 0.05),
+              },
+            ],
+          ]
+        : [],
+    ),
+  );
+
 export class FakeDecider implements Decider {
   readonly judged: DecideMultiInput[] = [];
   readonly extracted: DecideSchemaInput[] = [];
   /** The order check's calls (the reversed next_action and same_effect), answered from the turn just served. */
   readonly checked: DecideMultiInput[] = [];
+  /** A result held against the page after the goal question, answered from the turn just served. */
+  readonly held: DecideMultiInput[] = [];
   /** Goal triage calls (only `start_page_answers`), answered by `startPage` and kept out of `judged`. */
   readonly triaged: DecideMultiInput[] = [];
   /** Set to make extract() wait until released (a slow extract beside a decision). */
@@ -156,6 +180,17 @@ export class FakeDecider implements Decider {
           start_page_answers: { type: 'predicate', probability: this.startPage ? 0.9 : 0.1 },
         },
       });
+    }
+    if (
+      !('goal_met' in input.questions) &&
+      ('claim_shown' in input.questions || 'empty_1' in input.questions)
+    ) {
+      this.held.push(input);
+      if (this.failWith) return Promise.reject(this.failWith);
+      const served = this.turns[
+        Math.max(0, Math.min(this.index - 1, this.turns.length - 1))
+      ] as Turn;
+      return Promise.resolve({ success: true as const, answers: resultAnswers(input, served) });
     }
     // The order check's calls: the reversed next_action (with the plan's questions) and same_effect.
     if ('next_action_reversed' in input.questions || 'same_effect' in input.questions) {
@@ -244,7 +279,7 @@ export class FakeDecider implements Decider {
           }
         : {}),
       goal_met: { type: 'predicate', probability: turn.goalMet ?? 0.05 },
-      claim_shown: { type: 'predicate', probability: turn.claimShown ?? turn.goalMet ?? 0.05 },
+      ...resultAnswers(input, turn),
       needs_owner: { type: 'predicate', probability: turn.needsOwner ?? 0.02 },
       page_ready: { type: 'predicate', probability: turn.pageReady ?? 0.97 },
     };

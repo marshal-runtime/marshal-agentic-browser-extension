@@ -78,3 +78,32 @@ export function fits(schema: unknown, value: unknown): boolean {
     }
   });
 }
+
+/** Whether there is anything in it: null, blank text, and lists and objects of only such hold nothing (0 and false do). */
+export function hasValue(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === 'string') return value.trim() !== '';
+  return typeof value !== 'object' || Object.values(value).some(hasValue);
+}
+
+/** The fields of data that hold nothing, by path, the ones its schema names and it leaves out included. */
+export function emptyFields(
+  schema: Readonly<Record<string, unknown>> | undefined,
+  value: unknown,
+  path = '',
+): string[] {
+  const named = (schema?.['properties'] ?? {}) as Readonly<Record<string, Record<string, unknown>>>;
+  if (Array.isArray(value) && value.length)
+    return value.flatMap((item, index) =>
+      emptyFields(schema?.['items'] as typeof schema, item, `${path}[${String(index)}]`),
+    );
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    const fields = value as Readonly<Record<string, unknown>>;
+    const keys = [...new Set([...Object.keys(named), ...Object.keys(fields)])];
+    if (keys.length)
+      return keys.flatMap((key) =>
+        emptyFields(named[key], fields[key], path ? `${path}.${key}` : key),
+      );
+  }
+  return hasValue(value) ? [] : [path || 'result'];
+}

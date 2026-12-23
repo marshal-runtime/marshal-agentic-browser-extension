@@ -125,11 +125,15 @@ asked the `goal_met` question of the next section, on the whole page's text and 
 last action, and beside it (`claim_shown`) whether the page itself shows every fact of the answer and the data that came
 with `finish`. Below 0.4 for the goal or 0.5 for the claim, `finish` is refused with the page and Gemini goes on; the
 third refusal in a task ends it as `low_confidence` with reason `done_not_confirmed`. The same ending is given at once
-when no decision model answers: `answer` is then only what Gemini said. Data that does not fit the schema is extracted from the page beside the question.
+when no decision model answers: `answer` is then only what Gemini said. Each field the data leaves empty is asked about by
+name in the same request: when the page shows its value, `finish` is refused; a rightly empty field passes. Data that
+does not fit the schema is extracted from the page beside the question.
 
 Gemini often says its end in words instead of calling `finish`. The first such turn is put to `goal_met` too (0.75), with
-the answer and `want.data` extracted from the page beside it. When the goal is met the task ends there; when it is not,
-or nobody could say, Gemini is told to go on. The trace has `goal_met` on every such step.
+the answer and `want.data` extracted from the page beside it. When the goal is met, what the extract returned is held
+against the page with the same two checks (values and empty fields), one more request, and the task ends there. When the
+goal is not met, the extract is not borne out, or nobody could say, Gemini is told to go on, and hands the result over
+with `finish`. The trace has `goal_met` on every such step.
 
 When @marshal/live is missing, cannot open a session or loses the line, the task goes on with the decision model from
 the page as it is, and the trace has a `driver` line saying why. `driver: "decisions"` in the configuration turns
@@ -164,7 +168,9 @@ Gemini off. The next section is how a step works with the decision model.
      the wall clock all stop.
    - `browser.ask`, and `browser.task` without Gemini, check the decide capability before they open anything.
 4. **Rung 2:** when the goal is met and `want.data` is a JSON schema, one decide call with that schema (and the
-   screenshot) extracts the data.
+   screenshot) extracts the data. When it leaves fields empty, one more asks whether the page shows them: if it does, the
+   extract is asked again, and blank a second time ends the task as `low_confidence` / `done_not_confirmed`. Values it
+   did fill in are not checked against the page here.
 
 Fewer and overlapping calls (`src/engine/plan.ts`, `values.ts`, `speculate.ts`, `triage.ts`):
 

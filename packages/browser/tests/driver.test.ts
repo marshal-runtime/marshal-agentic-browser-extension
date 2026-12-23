@@ -13,12 +13,13 @@ import {
   type DriveSetup,
   type DriveTurn,
 } from '../src/engine/driver.js';
-import { fits } from '../src/engine/schema.js';
+import { emptyFields, fits } from '../src/engine/schema.js';
 import { runTask, type EngineDeps } from '../src/engine/task.js';
 import { el, FakeDecider, FakeTarget, page, saveShot } from './helpers.js';
 
 const URL = 'https://shop.example.com/products';
 const noSleep = (): Promise<void> => Promise.resolve();
+const NULLABLE = { type: 'object', properties: { price: { type: ['number', 'null'] } } };
 const PRICE = { type: 'object', properties: { price: { type: 'number' } }, required: ['price'] };
 
 type Call = readonly [name: string, args?: Record<string, unknown>];
@@ -427,15 +428,48 @@ describe('a turn that ends in words', () => {
     expect(result.stats.driver).toBe('gemini-4-live');
   });
 
-  it('reads the data again when the extract beside the question failed', async () => {
-    const decider = said(0.9, { price: 42 });
-    const extract = decider.extract.bind(decider);
-    let asked = 0;
-    decider.extract = (input) =>
-      (asked += 1) === 1 ? Promise.reject(new Error('refused')) : extract(input);
+  const BLANK = { answer: '', data: { price: null } };
+
+  it('does not end with an extract that failed, came back blank or is not on the page: finish hands it over', async () => {
+    const right = { choice: 'done', goalMet: 0.9 };
+    const failing = said(0.9);
+    failing.extract = () => Promise.reject(new Error('refused'));
+    for (const decider of [
+      failing,
+      new FakeDecider([{ ...right, emptyShown: 1 }, right], undefined, BLANK),
+      new FakeDecider([{ ...right, claimShown: 0.1 }, right], undefined, END),
+    ]) {
+      const drive = new FakeDrive(['It costs', [finish({ data: { price: 42 } })]]);
+      const result = await run(shop(), drive, WANTED, { decider });
+      expect(result).toMatchObject({ status: 'done', data: { price: 42 }, answer: 'It is done.' });
+      expect(drive.sent).toHaveLength(2);
+    }
+  });
+
+  it('is not done when finish leaves blank what the page shows too', async () => {
+    const wanted = { goal: 'get the price', want: { data: NULLABLE } };
+    const decider = new FakeDecider(
+      [{ choice: 'done', goalMet: 0.9, emptyShown: 1 }],
+      undefined,
+      BLANK,
+    );
+    const blank = finish({ data: { price: null } });
+    const result = await run(shop(), new FakeDrive(['It', [blank], [blank]]), wanted, { decider });
+    expect(result).toMatchObject({ status: 'low_confidence', reason: 'done_not_confirmed' });
+    expect(result.data).toBeUndefined();
+  });
+
+  it('ends with a field that is rightly empty, asked about by its name', async () => {
+    const data = { price: 42, discount: '' };
+    const decider = said(0.9, { answer: 'It costs 42.', data });
     const result = await run(shop(), new FakeDrive(['It costs']), WANTED, { decider });
-    expect(result).toMatchObject({ status: 'done', data: { price: 42 } });
-    expect(asked).toBe(2);
+    expect(result).toMatchObject({ status: 'done', data });
+    const asked = decider.held[0]?.questions ?? {};
+    expect(Object.keys(asked)).toEqual(['claim_shown', 'empty_1']);
+    expect(asked['claim_shown']?.instructions).toContain(
+      '{"answer":"It costs 42.","data":{"price":42}}',
+    );
+    expect(asked['empty_1']?.instructions).toContain('"discount"');
   });
 
   it('gives nothing from another site', async () => {
@@ -635,5 +669,59 @@ describe('fits: the data against its schema', () => {
     [{ type: 'string', pattern: '^a' }, 'a', false],
   ])('%j and %j: %s', (schema, value, expected) => {
     expect(fits(schema, value)).toBe(expected);
+  });
+});
+
+describe('the empty fields of a result', () => {
+  const books = { type: 'object', properties: { books: { type: 'array', items: PRICE } } };
+  it.each([
+    [PRICE, { price: 0 }, []],
+    [PRICE, { price: null }, ['price']],
+    [PRICE, { price: 1, by: ' ' }, ['by']],
+    [PRICE, {}, ['price']],
+    [books, { books: [] }, ['books']],
+    [books, { books: [{ price: 1 }, {}] }, ['books[1].price']],
+    [undefined, null, ['result']],
+  ])('%j and %j: %j', (schema, value, expected) => {
+    expect(emptyFields(schema, value)).toEqual(expected);
+  });
+});
+
+describe('the extract of a task the decision model drives', () => {
+  const WANTED = { goal: 'get the price', want: { data: PRICE } };
+  const BLANK = { price: null };
+  const decide = async (
+    emptyShown: number,
+    ...reads: readonly unknown[]
+  ): Promise<{ result: Awaited<ReturnType<typeof runTask>>; decider: FakeDecider }> => {
+    const decider = new FakeDecider([{ choice: 'done', goalMet: 0.95, emptyShown }]);
+    let asked = 0;
+    decider.extract = () => {
+      asked += 1;
+      return Promise.resolve({
+        success: true as const,
+        choice: reads[Math.min(asked, reads.length) - 1],
+      });
+    };
+    const target = new FakeTarget([page(URL, [el('e1')])]);
+    const result = await runTask({ target, decider, saveShot, sleep: noSleep }, WANTED);
+    return { result, decider };
+  };
+
+  it('is asked again when it leaves blank what the page shows, and is not done when it does so twice', async () => {
+    expect((await decide(1, BLANK, { price: 42 })).result).toMatchObject({
+      status: 'done',
+      data: { price: 42 },
+    });
+    const { result } = await decide(1, BLANK);
+    expect(result).toMatchObject({ status: 'low_confidence', reason: 'done_not_confirmed' });
+    expect(result.data).toBeUndefined();
+  });
+
+  it('ends with a field that is rightly empty, and asks nothing more when none is', async () => {
+    expect((await decide(0, BLANK)).result).toMatchObject({ status: 'done', data: BLANK });
+    const { result, decider } = await decide(1, { price: 42 });
+    expect(result.status).toBe('done');
+    expect(decider.held).toEqual([]);
   });
 });

@@ -25,7 +25,7 @@ import {
   type DriveResult,
   type DriveTurn,
 } from './driver.js';
-import { fits } from './schema.js';
+import { emptyFields, fits, hasValue } from './schema.js';
 import { actionGuard, leftHome, privateHost, siteOf } from './guards.js';
 import {
   actionOf,
@@ -364,7 +364,16 @@ const GOAL_MET_INSTRUCTIONS =
  */
 const CLAIM_INSTRUCTIONS =
   'Does the page as it is now itself show every fact of this claimed result? It is a claim to check, not evidence: a fact that is right but not on the page is not shown. Claimed result: ';
-const CLAIM_SHOWN_THRESHOLD = 0.5;
+/**
+ * Asked for each field a result leaves empty: an extract at times gives up with blanks, and a field can be rightly empty.
+ * Within the claim itself a rightly empty field made it look wrong (0.00).
+ */
+const emptyInstructions = (field: string): string =>
+  `Does the page as it is now show the value of "${field}" that the goal's result has a field for?`;
+/** Of a longer list of empty fields the first ones tell whether the result was read. */
+const MAX_EMPTY_ASKED = 20;
+/** At or above it the page shows the claim, or the value a field was left without. */
+const SHOWN_THRESHOLD = 0.5;
 /** Enough of goal_met when the one who chooses the steps says "done" too. */
 const PICKED_DONE_GOAL_MET = 0.4;
 const NEEDS_OWNER_INSTRUCTIONS =
@@ -415,6 +424,14 @@ const ORDERED_RUN_QUESTION =
 
 /** When a pointer gesture is over: at the button release, or when the mouse model says the result shows. */
 export type PointerEnd = 'release' | 'status';
+
+/** A result read off the page or handed over by a drive. */
+interface EndRead {
+  readonly answer?: unknown;
+  readonly data?: unknown;
+  /** The data comes from an extract, not from the drive: how long the task waited for it. */
+  readonly extractMs?: number;
+}
 
 export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskResult> {
   const settings: EngineSettings = {
@@ -1206,95 +1223,35 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     };
 
     /**
-     * The goal question to the decision model, on the page the drive ended on. `met` is null when nobody could say.
-     * `claim` is the result handed over with `finish`: the page has to show that too.
+     * What was read beside the goal question, and whether the page bears it out. `answer` is Gemini's own, when it gave
+     * one; an extract that failed or holds no result is not borne out.
      */
-    const askGoalMet = async (
+    const readEnd = async (
+      reading: Speculation,
       page: Snapshot,
       full: string,
       shot: Shot | null,
-      claim?: string,
-    ): Promise<{ readonly met: boolean | null; readonly said: string }> => {
-      const began = now();
-      modelCalls += 1;
-      try {
-        const output = await guard(() =>
-          deps.decider.judge({
-            state: promptOf(
-              input.goal,
-              { ...page, text: full },
-              values,
-              history,
-              null,
-              'screen',
-              RESULT_TEXT,
-            ),
-            ...(shot
-              ? { images: [{ url: `data:${shot.mimeType};base64,${shot.data}`, detail: 'auto' }] }
-              : {}),
-            questions: {
-              goal_met: {
-                type: 'predicate',
-                instructions: deps.instructions?.goalMet ?? GOAL_MET_INSTRUCTIONS,
-              },
-              ...(claim === undefined
-                ? {}
-                : {
-                    claim_shown: {
-                      type: 'predicate',
-                      instructions: CLAIM_INSTRUCTIONS + claim,
-                    },
-                  }),
-            },
-          }),
-        );
-        const ms = now() - began;
-        decisions += 1;
-        decisionMs += ms;
-        inputTokens += output.usage?.input_tokens ?? 0;
-        const goalMet = probability(output.answers['goal_met']);
-        const from = `from the decision model in ${String(ms)} ms`;
-        if (claim === undefined)
-          return {
-            met: goalMet >= settings.goalMetThreshold,
-            said: `goal_met ${goalMet.toFixed(2)} ${from}`,
-          };
-        const shown = probability(output.answers['claim_shown']);
-        return {
-          met: goalMet >= PICKED_DONE_GOAL_MET && shown >= CLAIM_SHOWN_THRESHOLD,
-          said: `goal_met ${goalMet.toFixed(2)}, claim_shown ${shown.toFixed(2)} ${from}`,
-        };
-      } catch (error) {
-        if (error instanceof Cancelled) throw error;
-        return {
-          met: null,
-          said: `the decision model did not say whether the goal is met (${error instanceof DecideError ? error.code : 'ERROR'})`,
-        };
-      }
-    };
-
-    const endOf = async (
-      reading: Speculation,
-    ): Promise<{
-      readonly answer?: unknown;
-      readonly data?: unknown;
-      readonly extractMs: number;
-    }> => {
+      answer?: unknown,
+    ): Promise<{ readonly end: EndRead; readonly met: boolean | null; readonly said: string }> => {
       phase('extracting');
       const began = now();
-      const end = await guard(() =>
+      const read = await guard(() =>
         reading.result.then(
           ({ choice }) => choice as { answer?: unknown; data?: unknown } | null,
           () => null,
         ),
       );
-      return { ...end, extractMs: now() - began };
+      const end = { data: read?.data, answer: answer ?? read?.answer, extractMs: now() - began };
+      phase('deciding');
+      if (input.want?.data ? end.data === undefined : !hasValue(end.answer))
+        return { end, met: false, said: 'the extract gave no result' };
+      return { end, ...(await askPage(page, full, shot, { result: end })) };
     };
 
     /**
      * A drive that stops calling and talks mostly means it is done, and asking it for `finish` costs seconds: the goal
-     * question says whether it is, with the answer and the data read beside it. Null: it is not met, or nobody could
-     * say, and the drive is asked to go on.
+     * question says whether it is, with the answer and the data read beside it and then held against the page. Null: it
+     * is not met, not borne out, or nobody could say, and the drive is asked to go on or to hand the result over itself.
      */
     const confirmEnd = async (
       page: Snapshot,
@@ -1303,19 +1260,27 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       record: Recorder,
     ): Promise<TaskResult | null> => {
       const reading = readBeside(page);
-      const { met, said } = await askGoalMet(page, full, shot);
+      const goal = await askPage(page, full, shot, { goal: true });
+      const read = goal.met ? await readEnd(reading, page, full, shot) : null;
+      const said = read ? `${goal.said}; ${read.said}` : goal.said;
       const moved = deps.target.changedSince?.(page) === true;
-      if (!met || moved) {
-        unusedCalls += 1;
-        record(
-          'ok',
-          `${met === false ? 'not the end: ' : ''}${said}${moved ? ', and the page moved on' : ''}`,
-        );
-        return null;
+      if (read?.met && !moved) {
+        record('stop', `goal met: ${said}`);
+        return finishDone({}, null, { ...read.end, answer: answerOf(read.end.answer).answer });
       }
-      record('stop', `goal met: ${said}`);
-      const { answer, ...end } = await endOf(reading);
-      return finishDone({}, null, { ...answerOf(answer), ...end });
+      unusedCalls += 1;
+      if (read && !read.met) {
+        refusedEnds += 1;
+        if (refusedEnds > MAX_REFUSED_ENDS) {
+          record('stop', `the end is not confirmed: ${said}`);
+          return finish('low_confidence', 'done_not_confirmed');
+        }
+      }
+      record(
+        'ok',
+        `${(read ?? goal).met === false ? 'not the end: ' : ''}${said}${moved ? ', and the page moved on' : ''}`,
+      );
+      return null;
     };
 
     /**
@@ -1335,20 +1300,21 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
           ? call.args['data']
           : undefined;
       const reading = wanted && fitting === undefined ? readBeside(page) : null;
-      const said = answerOf(call.args['answer']);
-      const claimed = { answer: call.args['answer'] || undefined, data: fitting };
-      const claim =
-        claimed.answer === undefined && fitting === undefined
-          ? undefined
-          : maskValues(JSON.stringify(claimed), values);
-      const asked = await askGoalMet(page, full, shot, claim);
+      const answer = call.args['answer'];
+      const said = answerOf(answer);
+      let asked = await askPage(page, full, shot, {
+        goal: true,
+        result: { answer, data: fitting },
+      });
+      let end: EndRead = { data: fitting };
+      if (reading && asked.met) {
+        const read = await readEnd(reading, page, full, shot, answer);
+        asked = { met: read.met, said: `${asked.said}; ${read.said}` };
+        end = read.end;
+      }
       if (asked.met && !deps.target.changedSince?.(page)) {
         record('stop', `goal met: ${asked.said}`);
-        return finishDone({}, null, {
-          data: fitting,
-          ...(reading ? await endOf(reading) : {}),
-          answer: said.answer,
-        });
+        return finishDone({}, null, { ...end, answer: said.answer });
       }
       if (reading) unusedCalls += 1;
       refusedEnds += 1;
@@ -1359,7 +1325,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       record('failed', `not the end: ${asked.said}`);
       return asked.met
         ? 'the page moved on while you were choosing'
-        : 'the page as it is now does not show that the whole goal is met, with everything your answer says';
+        : 'the page as it is now does not show that the whole goal is met, with everything your answer and data say, or it shows what they leave empty';
     };
 
     const endDriven = (offer: Offer, call: DriveCall, record: Recorder): Promise<TaskResult> => {
@@ -2132,15 +2098,110 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     }
   }
 
+  /**
+   * The questions that end a task, in one request to the decision model on the page as it is: whether the goal is met,
+   * and whether the page bears out the result, its values and the fields it leaves empty. `met` is null when nobody
+   * could say.
+   */
+  async function askPage(
+    page: Snapshot,
+    full: string,
+    shot: Shot | null,
+    about: {
+      readonly goal?: true;
+      readonly result?: { readonly answer?: unknown; readonly data?: unknown };
+      /** Only the empty fields of the result. */
+      readonly emptyOnly?: true;
+    },
+  ): Promise<{ readonly met: boolean | null; readonly said: string }> {
+    const { goal, result } = about;
+    const empty =
+      result?.data === undefined
+        ? []
+        : emptyFields(input.want?.data, result.data).slice(0, MAX_EMPTY_ASKED);
+    const claimed = result && { answer: result.answer, data: result.data };
+    const claim =
+      hasValue(claimed) && !about.emptyOnly
+        ? maskValues(
+            JSON.stringify(claimed, (_key, value: unknown) =>
+              hasValue(value) ? value : undefined,
+            ),
+            values,
+          )
+        : undefined;
+    if (!goal && claim === undefined && !empty.length)
+      return { met: true, said: 'no field is empty' };
+    const began = now();
+    modelCalls += 1;
+    try {
+      const output = await guard(() =>
+        deps.decider.judge({
+          state: promptOf(
+            input.goal,
+            { ...page, text: full },
+            values,
+            history,
+            null,
+            'screen',
+            RESULT_TEXT,
+          ),
+          ...(shot
+            ? { images: [{ url: `data:${shot.mimeType};base64,${shot.data}`, detail: 'auto' }] }
+            : {}),
+          questions: {
+            ...(goal && {
+              goal_met: {
+                type: 'predicate',
+                instructions: deps.instructions?.goalMet ?? GOAL_MET_INSTRUCTIONS,
+              },
+            }),
+            ...(claim !== undefined && {
+              claim_shown: { type: 'predicate', instructions: CLAIM_INSTRUCTIONS + claim },
+            }),
+            ...Object.fromEntries(
+              empty.map((field, index) => [
+                `empty_${String(index + 1)}`,
+                { type: 'predicate' as const, instructions: emptyInstructions(field) },
+              ]),
+            ),
+          },
+        }),
+      );
+      const ms = now() - began;
+      decisions += 1;
+      decisionMs += ms;
+      inputTokens += output.usage?.input_tokens ?? 0;
+      const said: string[] = [];
+      let met = true;
+      if (goal) {
+        const goalMet = probability(output.answers['goal_met']);
+        met = goalMet >= (claim === undefined ? settings.goalMetThreshold : PICKED_DONE_GOAL_MET);
+        said.push(`goal_met ${goalMet.toFixed(2)}`);
+      }
+      if (claim !== undefined) {
+        const shown = probability(output.answers['claim_shown']);
+        met &&= shown >= SHOWN_THRESHOLD;
+        said.push(`claim_shown ${shown.toFixed(2)}`);
+      }
+      for (const [index, field] of empty.entries()) {
+        const shown = probability(output.answers[`empty_${String(index + 1)}`]);
+        met &&= shown < SHOWN_THRESHOLD;
+        said.push(`${field} is empty, on the page ${shown.toFixed(2)}`);
+      }
+      return { met, said: `${said.join(', ')} from the decision model in ${String(ms)} ms` };
+    } catch (error) {
+      if (error instanceof Cancelled) throw error;
+      return {
+        met: null,
+        said: `the decision model did not say whether ${goal ? 'the goal is met' : 'the page shows the result'} (${error instanceof DecideError ? error.code : 'ERROR'})`,
+      };
+    }
+  }
+
   async function finishDone(
     answers: Readonly<Record<string, DecideAnswer>>,
     numbered: NumberedText | null,
-    driven: {
-      readonly answer?: string;
-      readonly data?: unknown;
-      /** The data comes from an extract, not from the drive: how long the task waited for it. */
-      readonly extractMs?: number;
-    } = {},
+    driven: EndRead & { readonly answer?: string } = {},
   ): Promise<TaskResult> {
     const extra: { data?: unknown; text?: string; answer?: string } = {
       ...(driven.answer ? { answer: driven.answer } : {}),
@@ -2204,6 +2265,13 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         output = await guard(() => extractNow(text));
         note = ready ? 'the early extract failed: asked again' : undefined;
       }
+      let held = await emptiesHold(output.choice, text);
+      if (held.met === false) {
+        modelCalls += 1;
+        output = await guard(() => extractNow(text));
+        note = `asked again: ${held.said}`;
+        held = await emptiesHold(output.choice, text);
+      }
       // The model read ⟨value name⟩ where the page showed a value; the caller gets the page's words back.
       extra.data = unmaskValues(output.choice, values);
       pushTrace({
@@ -2213,9 +2281,13 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         rung: 2,
         ms: now() - began,
         url: snapshot?.url ?? '',
-        outcome: 'ok',
-        ...(note ? { note } : {}),
+        outcome: held.met ? 'ok' : 'failed',
+        ...(held.met ? (note ? { note } : {}) : { note: `not confirmed: ${held.said}` }),
       });
+      if (!held.met) {
+        delete extra.data;
+        return await finish('low_confidence', 'done_not_confirmed', extra);
+      }
     } catch (error) {
       if (error instanceof Cancelled) throw error;
       pushTrace({
@@ -2390,6 +2462,15 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       })),
       probability: likely,
     };
+  }
+
+  /** Whether the page is without the values an extract left empty; nothing is asked when it left none. */
+  async function emptiesHold(data: unknown, text: string): ReturnType<typeof askPage> {
+    if (!snapshot || !emptyFields(input.want?.data, data).length) return { met: true, said: '' };
+    const shot = vision
+      ? await guard(() => deps.target.screenshot(DECISION_SHOT).catch(() => null))
+      : null;
+    return await askPage(snapshot, text, shot, { result: { data }, emptyOnly: true });
   }
 
   async function extractNow(text: string): ReturnType<Decider['extract']> {
