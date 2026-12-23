@@ -120,10 +120,16 @@ The goal triage, the plan questions and the early extract are not asked then. Th
 saved script fits (only when the start page has one), whether an `on: "auto"` goal needs the person's login, and where
 inside a picture to click or drop.
 
-Gemini often says its end in words instead of calling `finish`. The first such turn is put to the decision model: the
-`goal_met` question of the next section, on the whole page's text, with the answer and `want.data` extracted beside it. When
-the goal is met the task ends there (the trace has `goal_met` on that step); when it is not, or nobody could say, Gemini
-is told to go on.
+Nothing Gemini says ends the task as `done` by itself. When it calls `finish` with `done: true`, the decision model is
+asked the `goal_met` question of the next section, on the whole page's text and the marked picture as they are after the
+last action, and beside it (`claim_shown`) whether the page itself shows every fact of the answer and the data that came
+with `finish`. Below 0.4 for the goal or 0.5 for the claim, `finish` is refused with the page and Gemini goes on; the
+third refusal in a task ends it as `low_confidence` with reason `done_not_confirmed`. The same ending is given at once
+when no decision model answers: `answer` is then only what Gemini said. Data that does not fit the schema is extracted from the page beside the question.
+
+Gemini often says its end in words instead of calling `finish`. The first such turn is put to `goal_met` too (0.75), with
+the answer and `want.data` extracted from the page beside it. When the goal is met the task ends there; when it is not,
+or nobody could say, Gemini is told to go on. The trace has `goal_met` on every such step.
 
 When @marshal/live is missing, cannot open a session or loses the line, the task goes on with the decision model from
 the page as it is, and the trace has a `driver` line saying why. `driver: "decisions"` in the configuration turns

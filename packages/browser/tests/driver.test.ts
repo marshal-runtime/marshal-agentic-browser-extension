@@ -105,7 +105,9 @@ describe('a task Gemini Live drives', () => {
     );
     expect(result).toMatchObject({ status: 'done', data: { price: 42 }, answer: 'It is done.' });
     expect(result.stats).toMatchObject({ driver: 'gemini-4-live', steps: 1, decisions: 3 });
-    expect(decider.judged.map(({ questions }) => Object.keys(questions))).toEqual([['goal_met']]);
+    expect(decider.judged.map(({ questions }) => Object.keys(questions))).toEqual([
+      ['goal_met', 'claim_shown'],
+    ]);
     expect([decider.triaged, decider.extracted]).toEqual([[], []]);
     expect(drive.sent[0]?.text).toContain('Goal: get the price');
     expect(drive.sent[0]?.picture).toBe('AAAA');
@@ -469,6 +471,17 @@ describe('finish with done true', () => {
     );
   });
 
+  it('is refused when the goal is met but the page does not show all it says', async () => {
+    const decider = new FakeDecider([
+      { choice: 'done', goalMet: 0.95, claimShown: 0.1 },
+      { choice: 'done', goalMet: 0.95 },
+    ]);
+    const drive = new FakeDrive([[finish({ answer: 'It is 97.25, from 2003.' })], [said]]);
+    const result = await run(sum('97.25'), drive, { goal }, { decider });
+    expect(result).toMatchObject({ status: 'done', answer: 'The display shows 97.25.' });
+    expect(drive.sent[1]?.results?.[0]?.result).toMatchObject({ ok: false });
+  });
+
   it('is asked about with its answer and its data as a claim, the values masked', async () => {
     const decider = new FakeDecider([{ choice: 'done', goalMet: 0.95 }]);
     const drive = new FakeDrive([[finish({ answer: 'Ann Lee pays 42.', data: { price: 42 } })]]);
@@ -478,7 +491,7 @@ describe('finish with done true', () => {
       { goal, want: { data: PRICE }, values: { name: 'Ann Lee' } },
       { decider },
     );
-    const asked = decider.judged[0]?.questions['goal_met']?.instructions ?? '';
+    const asked = decider.judged[0]?.questions['claim_shown']?.instructions ?? '';
     expect(asked).toContain('{"answer":"⟨value name⟩ pays 42.","data":{"price":42}}');
   });
 

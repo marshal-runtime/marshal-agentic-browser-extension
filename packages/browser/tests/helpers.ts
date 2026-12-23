@@ -79,6 +79,8 @@ export interface Turn {
   readonly choice: string;
   readonly confidence?: number;
   readonly goalMet?: number;
+  /** Whether the page shows what came with `finish` (default: as goalMet). */
+  readonly claimShown?: number;
   readonly needsOwner?: number;
   readonly pageReady?: number;
   readonly probabilities?: Record<string, number>;
@@ -242,6 +244,7 @@ export class FakeDecider implements Decider {
           }
         : {}),
       goal_met: { type: 'predicate', probability: turn.goalMet ?? 0.05 },
+      claim_shown: { type: 'predicate', probability: turn.claimShown ?? turn.goalMet ?? 0.05 },
       needs_owner: { type: 'predicate', probability: turn.needsOwner ?? 0.02 },
       page_ready: { type: 'predicate', probability: turn.pageReady ?? 0.97 },
     };

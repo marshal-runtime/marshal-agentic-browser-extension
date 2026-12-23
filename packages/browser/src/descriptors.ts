@@ -441,7 +441,7 @@ export const DESCRIPTORS: readonly CapabilityDescriptor[] = [
       answer: {
         type: 'string',
         description:
-          'The goal answered in a sentence, or what the task waits for (only when Gemini Live drove).',
+          'The goal answered in a sentence, or what the task waits for (only when Gemini Live drove). With reason done_not_confirmed: what Gemini said, which the page was not confirmed to show.',
       },
       url: { type: 'string' },
       title: { type: 'string' },

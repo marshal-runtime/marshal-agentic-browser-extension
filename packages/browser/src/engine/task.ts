@@ -358,9 +358,15 @@ const SCRIPT_MIN_CONFIDENCE = 0.75;
 
 const GOAL_MET_INSTRUCTIONS =
   'Does the page as it is now visibly satisfy the WHOLE goal (the information the goal asks for is on screen, or the state it asks for is reached)?';
-/** Added to it when a drive ends the task: it can know an answer (a sum, a date) that the page does not show. */
+/**
+ * Asked beside it when a drive ends the task: it can know an answer (a sum, a date) that the page does not show. As one
+ * question with the goal, right ends and invented facts scored alike (0.69); apart they do not (0.80 and 0.34).
+ */
 const CLAIM_INSTRUCTIONS =
-  'And does the page itself show what this claimed result says? The claim is not evidence, even when it is right: ';
+  'Does the page as it is now itself show every fact of this claimed result? It is a claim to check, not evidence: a fact that is right but not on the page is not shown. Claimed result: ';
+const CLAIM_SHOWN_THRESHOLD = 0.5;
+/** Enough of goal_met when the one who chooses the steps says "done" too. */
+const PICKED_DONE_GOAL_MET = 0.4;
 const NEEDS_OWNER_INSTRUCTIONS =
   'Is the next step one only the person should take: picking an account, signing in, granting or connecting access, accepting terms, paying, or sending something to someone, when the goal does not ask for exactly that?';
 const PAGE_READY_INSTRUCTIONS =
@@ -1201,15 +1207,14 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
 
     /**
      * The goal question to the decision model, on the page the drive ended on. `met` is null when nobody could say.
-     * `claim` is the result the drive hands over: the page has to show that too.
+     * `claim` is the result handed over with `finish`: the page has to show that too.
      */
     const askGoalMet = async (
       page: Snapshot,
       full: string,
       shot: Shot | null,
-      claim = '',
+      claim?: string,
     ): Promise<{ readonly met: boolean | null; readonly said: string }> => {
-      const question = deps.instructions?.goalMet ?? GOAL_MET_INSTRUCTIONS;
       const began = now();
       modelCalls += 1;
       try {
@@ -1230,8 +1235,16 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
             questions: {
               goal_met: {
                 type: 'predicate',
-                instructions: claim ? `${question} ${CLAIM_INSTRUCTIONS}${claim}` : question,
+                instructions: deps.instructions?.goalMet ?? GOAL_MET_INSTRUCTIONS,
               },
+              ...(claim === undefined
+                ? {}
+                : {
+                    claim_shown: {
+                      type: 'predicate',
+                      instructions: CLAIM_INSTRUCTIONS + claim,
+                    },
+                  }),
             },
           }),
         );
@@ -1240,9 +1253,16 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         decisionMs += ms;
         inputTokens += output.usage?.input_tokens ?? 0;
         const goalMet = probability(output.answers['goal_met']);
+        const from = `from the decision model in ${String(ms)} ms`;
+        if (claim === undefined)
+          return {
+            met: goalMet >= settings.goalMetThreshold,
+            said: `goal_met ${goalMet.toFixed(2)} ${from}`,
+          };
+        const shown = probability(output.answers['claim_shown']);
         return {
-          met: goalMet >= settings.goalMetThreshold,
-          said: `goal_met ${goalMet.toFixed(2)} from the decision model in ${String(ms)} ms`,
+          met: goalMet >= PICKED_DONE_GOAL_MET && shown >= CLAIM_SHOWN_THRESHOLD,
+          said: `goal_met ${goalMet.toFixed(2)}, claim_shown ${shown.toFixed(2)} ${from}`,
         };
       } catch (error) {
         if (error instanceof Cancelled) throw error;
@@ -1316,10 +1336,11 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
           : undefined;
       const reading = wanted && fitting === undefined ? readBeside(page) : null;
       const said = answerOf(call.args['answer']);
-      const claim = maskValues(
-        JSON.stringify({ answer: call.args['answer'] || undefined, data: fitting }),
-        values,
-      );
+      const claimed = { answer: call.args['answer'] || undefined, data: fitting };
+      const claim =
+        claimed.answer === undefined && fitting === undefined
+          ? undefined
+          : maskValues(JSON.stringify(claimed), values);
       const asked = await askGoalMet(page, full, shot, claim);
       if (asked.met && !deps.target.changedSince?.(page)) {
         record('stop', `goal met: ${asked.said}`);
@@ -1757,7 +1778,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       if (
         (checks.goalMet >= settings.goalMetThreshold &&
           (STILL_CHOICES.has(choice.choice) || weakPick)) ||
-        (choice.choice === 'done' && checks.goalMet >= 0.4)
+        (choice.choice === 'done' && checks.goalMet >= PICKED_DONE_GOAL_MET)
       ) {
         record('stop', 'goal met');
         return finishDone(answers, numbered);
