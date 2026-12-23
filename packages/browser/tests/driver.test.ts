@@ -128,7 +128,9 @@ describe('a task Gemini Live drives', () => {
   });
 
   it('extracts the data when what came with finish does not fit the schema', async () => {
-    const decider = new FakeDecider([{ choice: 'done', goalMet: 0.95 }]);
+    const decider = new FakeDecider([{ choice: 'done', goalMet: 0.95 }], undefined, {
+      data: { price: 42 },
+    });
     const drive = new FakeDrive([[finish({ data: { price: 'forty-two' } })]]);
     const result = await run(
       new FakeTarget([page(URL, [el('e1')])]),
