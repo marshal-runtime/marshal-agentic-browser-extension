@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "identity": "@marshal/browser",
   "displayName": "Browser",
-  "version": "0.5.1-live.38",
+  "version": "0.5.1-live.41",
   "entrypoint": "dist/runtime.cjs",
   "moduleFormat": "commonjs-bundle-v1",
   "configuration": {
@@ -24,6 +24,10 @@
         "artifactDir": {
           "type": "string",
           "description": "Where screenshots and videos are saved; default <tmp>/marshal-browser/artifacts."
+        },
+        "driver": {
+          "enum": ["live", "decisions"],
+          "description": "Who chooses browser.task's steps: live (default) = Gemini Live through @marshal/live, with the decision model when it is missing or its line drops; decisions = the decision model only."
         },
         "scriptsDir": {
           "type": "string",
@@ -108,7 +112,7 @@
     }
   },
   "agentGuidance": {
-    "purpose": "One browser for agents: a Chrome it starts (agent, visitor, offline profiles), the person's own Chrome (on:\"user\") or a native macOS app via Accessibility (on:\"app\"). A task is a code loop; each step is one marshal.models.decide call.",
+    "purpose": "One browser for agents: a Chrome it starts (agent, visitor, offline profiles), the person's own Chrome (on:\"user\") or a native macOS app via Accessibility (on:\"app\"). A task is a code loop; Gemini Live or marshal.models.decide picks each step.",
     "when": "browser.task: 'open X and get me Y' or a few UI steps; browser.ask: questions about one page; browser.session.*: drive it yourself. Own login: on:\"user\"; if status says not_connected, run browser.chrome.install (macOS, background).",
     "recipe": "browser.task {goal, startUrl, want: {data: <JSON schema>, text, screenshot}, values: {name: text to type}} returns {status, data, text, artifacts, trace}. On needs_owner, needs_input or low_confidence, read reason, candidates and the screenshot, then decide yourself.",
     "boundaries": "Task: types only caller values; stops in code on leaving its site, off-site forms/links, OAuth/checkout/payment pages, private addresses, app signals. No key or text reaches a password field. evaluate: managed Chrome only. Own Chrome: background tabs, text-only. Apps: no real input by default."

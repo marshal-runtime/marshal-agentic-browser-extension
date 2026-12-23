@@ -1,5 +1,7 @@
 /**
- * The step engine behind `browser.task`. Each step: snapshot the page (code), draw the offered refs on a screenshot
+ * The step engine behind `browser.task`. With a driver (driver.ts), Gemini Live chooses the steps: snapshot the page,
+ * send it, take the function calls it answers with, act. Without one, or when its line fails, each step is a decision
+ * of the decision model: snapshot the page (code), draw the offered refs on a screenshot
  * (code), ask ONE `marshal.models.decide` call four questions together (next_action, goal_met, needs_owner,
  * page_ready), check the answer against the code guards, act. Rungs:
  *   0 code: navigation, snapshots, guards, waits the code decides on;
@@ -8,6 +10,22 @@
  * The driving agent is rung 3: every stop it cannot settle comes back as a typed status, never a bigger model here.
  */
 import { DecideError, type Decider } from './decider.js';
+import {
+  driveGoal,
+  driveInstructions,
+  drivePage,
+  driveTools,
+  endSchema,
+  namesAnother,
+  garbled,
+  offerOf,
+  type Drive,
+  type DriveCall,
+  type Driver,
+  type DriveResult,
+  type DriveTurn,
+} from './driver.js';
+import { emptyFields, fits, hasValue } from './schema.js';
 import { actionGuard, leftHome, privateHost, siteOf } from './guards.js';
 import {
   actionOf,
@@ -145,6 +163,8 @@ export interface TaskResult {
   readonly reason?: string;
   readonly data?: unknown;
   readonly text?: string;
+  /** What Gemini said when it ended the task: the answer, or what it waits for. */
+  readonly answer?: string;
   readonly url: string;
   readonly title: string;
   readonly artifacts: readonly Artifact[];
@@ -174,6 +194,8 @@ export interface TaskResult {
     readonly unusedCalls: number;
     /** Actions taken from a plan, without a decision of their own. */
     readonly plannedActions: number;
+    /** Who chose the steps, at the end of the task; absent when nothing had to be chosen (a script did it all). */
+    readonly driver?: 'gemini-4-live' | 'decisions';
   };
 }
 
@@ -238,6 +260,8 @@ export const DEFAULT_SETTINGS: EngineSettings = {
 export interface EngineDeps {
   readonly target: Target;
   readonly decider: Decider;
+  /** Gemini Live chooses the steps; the decision model goes on when it cannot (engine/driver.ts). */
+  readonly driver?: Driver;
   readonly saveShot: (shot: Shot, label: string) => Promise<string>;
   /** Also keep each step's marked screenshot as an artifact (`step-N`), for debugging and proofs. */
   readonly keepStepShots?: boolean;
@@ -334,6 +358,24 @@ const SCRIPT_MIN_CONFIDENCE = 0.75;
 
 const GOAL_MET_INSTRUCTIONS =
   'Does the page as it is now visibly satisfy the WHOLE goal (the information the goal asks for is on screen, or the state it asks for is reached)?';
+/**
+ * Asked beside it when a drive ends the task: it can know an answer (a sum, a date) that the page does not show. As one
+ * question with the goal, right ends and invented facts scored alike (0.69); apart they do not (0.80 and 0.34).
+ */
+const CLAIM_INSTRUCTIONS =
+  'Does the page as it is now itself show every fact of this claimed result? It is a claim to check, not evidence: a fact that is right but not on the page is not shown. Claimed result: ';
+/**
+ * Asked for each field a result leaves empty: an extract at times gives up with blanks, and a field can be rightly empty.
+ * Within the claim itself a rightly empty field made it look wrong (0.00).
+ */
+const emptyInstructions = (field: string): string =>
+  `Does the page as it is now show the value of "${field}" that the goal's result has a field for?`;
+/** Of a longer list of empty fields the first ones tell whether the result was read. */
+const MAX_EMPTY_ASKED = 20;
+/** At or above it the page shows the claim, or the value a field was left without. */
+const SHOWN_THRESHOLD = 0.5;
+/** Enough of goal_met when the one who chooses the steps says "done" too. */
+const PICKED_DONE_GOAL_MET = 0.4;
 const NEEDS_OWNER_INSTRUCTIONS =
   'Is the next step one only the person should take: picking an account, signing in, granting or connecting access, accepting terms, paying, or sending something to someone, when the goal does not ask for exactly that?';
 const PAGE_READY_INSTRUCTIONS =
@@ -357,6 +399,12 @@ const RESULT_TEXT = 20_000;
 const MAX_ERRORS = 3;
 /** Decisions dropped in a row because the page navigated under them before the task stops (a page that keeps navigating). */
 const MAX_STALE_IN_ROW = 4;
+/** Longest wait for one answer of a drive. */
+const DRIVE_WAIT_MS = 20_000;
+/** Turns in a row a drive may end in words, each answered with a reminder, before the decision model takes over. */
+const MAX_WORDS_IN_ROW = 2;
+/** Ends of a drive the page did not bear out, in one task: the next one ends it unconfirmed. */
+const MAX_REFUSED_ENDS = 2;
 const STOP_CHOICES: ReadonlySet<string> = new Set(['done', 'blocked', 'need_value', 'ask_owner']);
 /** Picks that leave the page's state as it is: with a high goal_met they end the task rather than run. */
 const STILL_CHOICES: ReadonlySet<string> = new Set(['done', 'wait', 'scroll_down', 'scroll_up']);
@@ -376,6 +424,14 @@ const ORDERED_RUN_QUESTION =
 
 /** When a pointer gesture is over: at the button release, or when the mouse model says the result shows. */
 export type PointerEnd = 'release' | 'status';
+
+/** A result read off the page or handed over by a drive. */
+interface EndRead {
+  readonly answer?: unknown;
+  readonly data?: unknown;
+  /** The data comes from an extract, not from the drive: how long the task waited for it. */
+  readonly extractMs?: number;
+}
 
 export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskResult> {
   const settings: EngineSettings = {
@@ -418,6 +474,8 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
   let modelCalls = 0;
   let unusedCalls = 0;
   let plannedActions = 0;
+  let driver: TaskResult['stats']['driver'];
+  let opening: Promise<Drive> | null = null;
   let acted = 0;
   let snapshot: Snapshot | null = null;
   const fields = settings.valuePointers ? pointerFields(input.want?.data) : null;
@@ -489,7 +547,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
   const finish = async (
     status: TaskStatus,
     reason?: string,
-    extra: Partial<Pick<TaskResult, 'data' | 'text' | 'candidates' | 'element'>> = {},
+    extra: Partial<Pick<TaskResult, 'data' | 'text' | 'answer' | 'candidates' | 'element'>> = {},
   ): Promise<TaskResult> => {
     // Every stop but a clean `done` carries what the page looked like, so the driver can decide from it.
     if (status !== 'done' || input.want?.screenshot) {
@@ -525,6 +583,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         modelCalls,
         unusedCalls,
         plannedActions,
+        ...(driver ? { driver } : {}),
       },
     };
   };
@@ -564,6 +623,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       : Promise.resolve(input.startPageAnswers).catch(() => false);
   if (
     startPageAnswers === null &&
+    !deps.driver &&
     settings.speculativeExtract &&
     input.want?.data &&
     input.startUrl
@@ -581,10 +641,23 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     if (error instanceof Cancelled) return await finish('cancelled', 'cancelled_by_caller');
     throw error;
   } finally {
+    // Also a line that was still opening when the task ended.
+    void (opening as Promise<Drive> | null)?.then((line) => line.close()).catch(() => undefined);
     await deps.target.release?.().catch(() => undefined);
   }
 
   async function steps(): Promise<TaskResult> {
+    opening =
+      deps.driver?.open({
+        instructions: driveInstructions(deps.target.backend),
+        tools: driveTools({
+          valueNames: Object.keys(values),
+          gestures: deps.target.gestures === true,
+          pointer: Boolean(deps.hands),
+          data: input.want?.data,
+        }),
+      }) ?? null;
+    opening?.catch(() => undefined);
     if (input.startUrl) {
       phase('navigating');
       const { value: opened, ms } = await timed(() =>
@@ -811,6 +884,465 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       return { outcome };
     };
 
+    /** The page with every offered element boxed; null without vision or when the page cannot be captured. */
+    const markedShot = async (
+      offers: readonly Offer[],
+      refOf = ({ ref }: SnapshotElement): string => ref,
+    ): Promise<{ value: Shot; ms: number } | null> => {
+      if (!vision) return null;
+      const marked = offers.flatMap((offer) =>
+        offer.element && !offer.element.offscreen ? [offer.element] : [],
+      );
+      try {
+        const taken = await timed(() =>
+          guard(() =>
+            deps.target.screenshot({
+              ...DECISION_SHOT,
+              marks: unique(marked).map((element) => ({ ...element, ref: refOf(element) })),
+            }),
+          ),
+        );
+        if (deps.keepStepShots) {
+          const label = `step-${String(acted + 1)}`;
+          // Saved beside the decision: the file write never delays the step.
+          saving.push(
+            deps.saveShot(taken.value, label).then((file) => {
+              artifacts.push({ kind: 'screenshot', label, path: file });
+            }),
+          );
+        }
+        return taken;
+      } catch (error) {
+        if (error instanceof Cancelled) throw error;
+        return null;
+      }
+    };
+
+    let drive: Drive | null = null;
+    /** Results of the last calls, sent with the page as it is at the next look. */
+    let owed: DriveResult[] = [];
+    let driveKnowsGoal = false;
+    let sentText: string | null = null;
+    let wordsInRow = 0;
+    /** Gemini at times asks for the very value it was given: the first time it is told which ones it has. */
+    let toldOfValues = false;
+    let refusedEnds = 0;
+    let pagesShown = 0;
+    /**
+     * Every element the drive was shown, by the ref it was shown with. The ref names its page (p3e12), because a call may
+     * already be on its way when the next page goes out: "e12" would then mean another element.
+     */
+    const shownAs = new Map<
+      string,
+      {
+        readonly element: SnapshotElement;
+        readonly page: Snapshot;
+        readonly offers: readonly Offer[];
+      }
+    >();
+
+    const driveLost = (why: string): void => {
+      drive = null;
+      driver = 'decisions';
+      pushTrace({
+        step: acted + 1,
+        action: 'driver',
+        say: SAY.decide,
+        rung: 0,
+        ms: 0,
+        url: snapshot?.url ?? '',
+        outcome: 'failed',
+        note: `Gemini Live does not drive (${clip(why, 160)}): the decision model goes on from the page as it is`,
+      });
+    };
+
+    /**
+     * One turn of the drive: the page goes out (as the results of its last calls), the calls it answers with are taken in
+     * order through execute(). A call that was not chosen from the page as it is now (one after the first, one made before
+     * this page was read, one with a ref of an earlier page) is re-found on it like a planned step (plan.ts); once one
+     * fails, stops or changes the page, the rest are answered "not done", also those made before the drive read of it.
+     * Null: look again.
+     */
+    const driveStep = async (
+      line: Drive,
+      page: Snapshot,
+      offers: readonly Offer[],
+      snapMs: number,
+    ): Promise<TaskResult | null> => {
+      const full = await guard(() => deps.target.fullText().catch(() => page.text));
+      pagesShown += 1;
+      const refOf = ({ ref }: SnapshotElement): string => `p${String(pagesShown)}${ref}`;
+      for (const element of page.elements) shownAs.set(refOf(element), { element, page, offers });
+      const shot = await markedShot(offers, refOf);
+      const picture = shot?.value.mimeType === 'image/jpeg' ? { picture: shot.value.data } : {};
+      const shown = drivePage(
+        {
+          ...page,
+          elements: page.elements.map((element) => ({ ...element, ref: refOf(element) })),
+        },
+        full,
+        sentText,
+        values,
+      );
+      const last = owed.at(-1);
+      const message = last
+        ? {
+            results: [
+              ...owed.slice(0, -1),
+              { ...last, result: { ...last.result, page: shown }, ...picture },
+            ],
+          }
+        : {
+            text: driveKnowsGoal
+              ? `${shown}\nYou spoke, and nobody hears words: call the next tool, or finish with the answer.`
+              : `${driveGoal(input.goal, history, values)}\n${shown}`,
+            ...picture,
+          };
+      const unreadFailure = owed.some(({ result }) => result['ok'] === false);
+      owed = [];
+      sentText = full;
+      driveKnowsGoal = true;
+      phase('deciding');
+      const began = now();
+      modelCalls += 1;
+      let turn: DriveTurn;
+      try {
+        const waitMs = Math.max(
+          1_000,
+          Math.min(DRIVE_WAIT_MS, settings.wallMs - (now() - started)),
+        );
+        turn = await guard(() => line.next({ ...message, waitMs }));
+      } catch (error) {
+        if (error instanceof Cancelled) throw error;
+        driveLost(error instanceof Error ? error.message : String(error));
+        return null;
+      }
+      const ms = now() - began;
+      decisions += 1;
+      decisionMs += ms;
+      driver = 'gemini-4-live';
+
+      const stepNo = acted + 1;
+      const recorderFor = (
+        action: string,
+        offer: Offer | undefined,
+        at: Snapshot,
+        index: number,
+      ): Recorder => {
+        const step = acted + 1;
+        return (outcome, note, actMs) => {
+          pushTrace({
+            step,
+            action,
+            say: offer ? sayOffer(offer) : SAY.decide,
+            rung: 1,
+            ms: index === 0 ? ms : 0,
+            ...(actMs === undefined ? {} : { actMs }),
+            url: at.url,
+            ...(index === 0
+              ? { snapMs, ...(shot ? { shotMs: shot.ms } : {}) }
+              : { planned: { by: stepNo, index: index + 1 } }),
+            outcome,
+            ...(note ? { note } : {}),
+          });
+        };
+      };
+      const answer = (call: DriveCall, result: Record<string, unknown>): void => {
+        owed.push({ id: call.id, name: call.name, result });
+      };
+
+      /** Why the calls still to come are not done ('' while they are). */
+      let halt = '';
+      if (picking) {
+        const pending = picking;
+        picking = null;
+        const picked = await guard(() => pending);
+        if (picked) {
+          const replayed = await replayScript(picked, page);
+          if (typeof replayed !== 'number') return replayed;
+          if (replayed > 0) halt = 'a saved script of this site did the first steps';
+        }
+      }
+      if (!halt && deps.target.changedSince?.(page)) {
+        staleInRow += 1;
+        halt = 'the page moved on while you were choosing';
+        recorderFor('decide', undefined, page, 0)('ok', `${halt}: the page is read again`);
+        if (staleInRow >= MAX_STALE_IN_ROW) return finish('blocked', 'page_keeps_navigating');
+      }
+      if (turn.calls.length === 0) {
+        wordsInRow += 1;
+        const words = `words, no call: ${clip(turn.said ?? '', 160)}`;
+        const record = recorderFor('decide', undefined, page, 0);
+        if (wordsInRow > 1 || halt) record('ok', words);
+        else {
+          const ended = await confirmEnd(page, full, shot?.value ?? null, (outcome, note) => {
+            record(outcome, `${words}; ${note ?? ''}`);
+          });
+          if (ended) return ended;
+        }
+        if (wordsInRow > MAX_WORDS_IN_ROW) driveLost('it keeps answering in words');
+        return null;
+      }
+      wordsInRow = 0;
+
+      if (!halt && turn.early && unreadFailure) halt = 'a call before it was not done';
+      for (const [index, call] of turn.calls.entries()) {
+        if (halt) {
+          answer(call, { ok: false, error: `not done: ${halt}` });
+          continue;
+        }
+        let at = page;
+        const ref = typeof call.args['ref'] === 'string' ? call.args['ref'] : '';
+        const named = `${call.name}${ref ? ` ${ref}` : ''}`;
+        const chosen = shownAs.get(ref);
+        const slip = chosen && namesAnother(call, chosen.element, chosen.page, values);
+        let offer =
+          (ref && !chosen) || slip
+            ? undefined
+            : offerOf(
+                chosen ? { ...call, args: { ...call.args, ref: chosen.element.ref } } : call,
+                chosen?.offers ?? offers,
+              );
+        if (index > 0) {
+          if (expired()) return finish('budget', 'time_limit');
+          if (acted >= settings.maxSteps) return finish('budget', 'step_limit');
+          phase('reading');
+          try {
+            at = await guard(() => deps.target.snapshot());
+          } catch (error) {
+            if (error instanceof Cancelled) throw error;
+            halt = 'the page could not be read';
+            answer(call, { ok: false, error: `not done: ${halt}` });
+            continue;
+          }
+          snapshot = at;
+          fillExpect(at);
+        }
+        if (!slip && (index > 0 || turn.early || (chosen && chosen.page !== page))) {
+          // Enter in a field is offered once the typing before it is done, so only the fresh page can offer it.
+          const kind = offer?.kind ?? (call.name === 'submit' ? 'submit' : undefined);
+          const found =
+            chosen && kind
+              ? relocate(
+                  { ...offer, action: call.name, kind, element: chosen.element, confidence: 1 },
+                  at,
+                  { url: chosen.page.url, structure: structureOf(chosen.page) },
+                )
+              : { ok: false as const, why: 'it needs a look at the page first' };
+          if (!found.ok) {
+            halt = found.why;
+            answer(call, { ok: false, error: `not done: ${halt}` });
+            continue;
+          }
+          offer = buildOffers(at, { values, lastTyped, canGoBack: navigated && acted > 0 }).find(
+            (candidate) => candidate.action === found.action,
+          );
+        }
+        const record = recorderFor(offer?.action ?? named, offer, at, index);
+        if (!offer) {
+          halt = slip
+            ? `${ref} is not the element it names`
+            : `${named} is not possible on the page as it is now`;
+          record('failed', halt);
+          answer(call, { ok: false, error: halt });
+          errors += 1;
+          if (errors >= MAX_ERRORS) return finish('blocked', 'no_progress_possible');
+          continue;
+        }
+        if (STOP_CHOICES.has(offer.kind)) {
+          const unused =
+            offer.kind === 'need_value' && !toldOfValues
+              ? [...new Set(offers.flatMap(({ valueName }) => valueName ?? []))]
+              : [];
+          if (!garbled(call) && !unused.length) {
+            if (offer.kind !== 'done') return endDriven(offer, call, record);
+            const ended = await finishDriven(call, page, full, shot?.value ?? null, record);
+            if (typeof ended !== 'string') return ended;
+            halt = ended;
+            answer(call, { ok: false, error: `not the end: ${halt}` });
+            continue;
+          }
+          toldOfValues ||= unused.length > 0;
+          halt = unused.length
+            ? `supplied and can be typed on this page, by name: ${unused.join(', ')}. When none of them is for it, call need_value again`
+            : 'its words came through garbled, so call it again';
+          record('failed', halt);
+          answer(call, { ok: false, error: halt });
+          errors += 1;
+          if (errors >= MAX_ERRORS) return finish('blocked', 'no_progress_possible');
+          continue;
+        }
+        let why = '';
+        const executed = await execute(offer, at, (outcome, note, actMs) => {
+          why = note ?? '';
+          record(outcome, note, actMs);
+        });
+        if ('stop' in executed) return executed.stop;
+        if ('stale' in executed) {
+          staleInRow += 1;
+          if (staleInRow >= MAX_STALE_IN_ROW) return finish('blocked', 'page_keeps_navigating');
+          halt = 'the page moved on while you were choosing';
+          answer(call, { ok: false, error: `not done: ${halt}` });
+          continue;
+        }
+        staleInRow = 0;
+        if (index > 0) plannedActions += 1;
+        if ('failed' in executed) {
+          halt = 'the call before it failed';
+          answer(call, { ok: false, error: maskValues(why, values) || 'it did not work' });
+          continue;
+        }
+        answer(call, { ok: true });
+        if (executed.outcome.navigated) halt = 'the call before it opened another page';
+      }
+      return null;
+    };
+
+    // Like data, words about a page the tab was moved to do not answer for the task's site.
+    const answerOf = (said: unknown): { readonly answer?: string } =>
+      typeof said === 'string' && said && !leftHome(home, snapshot?.url ?? '', allowedSites)
+        ? { answer: String(unmaskValues(said, values)) }
+        : {};
+
+    /** The answer and the data read off the page while the goal question is asked. */
+    const readBeside = (page: Snapshot): Speculation => {
+      modelCalls += 1;
+      return speculate(
+        {
+          target: deps.target,
+          decider: deps.decider,
+          goal: input.goal,
+          schema: endSchema(input.want?.data),
+          vision,
+          resultText: RESULT_TEXT,
+          values,
+        },
+        page,
+        signature(page),
+      );
+    };
+
+    /**
+     * What was read beside the goal question, and whether the page bears it out. `answer` is Gemini's own, when it gave
+     * one; an extract that failed or holds no result is not borne out.
+     */
+    const readEnd = async (
+      reading: Speculation,
+      page: Snapshot,
+      full: string,
+      shot: Shot | null,
+      answer?: unknown,
+    ): Promise<{ readonly end: EndRead; readonly met: boolean | null; readonly said: string }> => {
+      phase('extracting');
+      const began = now();
+      const read = await guard(() =>
+        reading.result.then(
+          ({ choice }) => choice as { answer?: unknown; data?: unknown } | null,
+          () => null,
+        ),
+      );
+      const end = { data: read?.data, answer: answer ?? read?.answer, extractMs: now() - began };
+      phase('deciding');
+      if (input.want?.data ? end.data === undefined : !hasValue(end.answer))
+        return { end, met: false, said: 'the extract gave no result' };
+      return { end, ...(await askPage(page, full, shot, { result: end })) };
+    };
+
+    /**
+     * A drive that stops calling and talks mostly means it is done, and asking it for `finish` costs seconds: the goal
+     * question says whether it is, with the answer and the data read beside it and then held against the page. Null: it
+     * is not met, not borne out, or nobody could say, and the drive is asked to go on or to hand the result over itself.
+     */
+    const confirmEnd = async (
+      page: Snapshot,
+      full: string,
+      shot: Shot | null,
+      record: Recorder,
+    ): Promise<TaskResult | null> => {
+      const reading = readBeside(page);
+      const goal = await askPage(page, full, shot, { goal: true });
+      const read = goal.met ? await readEnd(reading, page, full, shot) : null;
+      const said = read ? `${goal.said}; ${read.said}` : goal.said;
+      const moved = deps.target.changedSince?.(page) === true;
+      if (read?.met && !moved) {
+        record('stop', `goal met: ${said}`);
+        return finishDone({}, null, { ...read.end, answer: answerOf(read.end.answer).answer });
+      }
+      unusedCalls += 1;
+      if (read && !read.met) {
+        refusedEnds += 1;
+        if (refusedEnds > MAX_REFUSED_ENDS) {
+          record('stop', `the end is not confirmed: ${said}`);
+          return finish('low_confidence', 'done_not_confirmed');
+        }
+      }
+      record(
+        'ok',
+        `${(read ?? goal).met === false ? 'not the end: ' : ''}${said}${moved ? ', and the page moved on' : ''}`,
+      );
+      return null;
+    };
+
+    /**
+     * `finish` with done true: taken only when the page bears out the goal and the result handed over. Otherwise why it
+     * is not the end, for the drive to go on from; repeated, or with nobody to ask, the task ends unconfirmed.
+     */
+    const finishDriven = async (
+      call: DriveCall,
+      page: Snapshot,
+      full: string,
+      shot: Shot | null,
+      record: Recorder,
+    ): Promise<TaskResult | string> => {
+      const wanted = input.want?.data;
+      const fitting =
+        wanted && fits(wanted, unmaskValues(call.args['data'], values))
+          ? call.args['data']
+          : undefined;
+      const reading = wanted && fitting === undefined ? readBeside(page) : null;
+      const answer = call.args['answer'];
+      const said = answerOf(answer);
+      let asked = await askPage(page, full, shot, {
+        goal: true,
+        result: { answer, data: fitting },
+      });
+      let end: EndRead = { data: fitting };
+      if (reading && asked.met) {
+        const read = await readEnd(reading, page, full, shot, answer);
+        asked = { met: read.met, said: `${asked.said}; ${read.said}` };
+        end = read.end;
+      }
+      if (asked.met && !deps.target.changedSince?.(page)) {
+        record('stop', `goal met: ${asked.said}`);
+        return finishDone({}, null, { ...end, answer: said.answer });
+      }
+      if (reading) unusedCalls += 1;
+      refusedEnds += 1;
+      if (asked.met === null || refusedEnds > MAX_REFUSED_ENDS) {
+        record('stop', `the end is not confirmed: ${asked.said}`);
+        return finish('low_confidence', 'done_not_confirmed', said);
+      }
+      record('failed', `not the end: ${asked.said}`);
+      return asked.met
+        ? 'the page moved on while you were choosing'
+        : 'the page as it is now does not show that the whole goal is met, with everything your answer and data say, or it shows what they leave empty';
+    };
+
+    const endDriven = (offer: Offer, call: DriveCall, record: Recorder): Promise<TaskResult> => {
+      const answer = answerOf(call.args['answer'] ?? call.args['why'] ?? call.args['what']);
+      switch (offer.kind) {
+        case 'ask_owner':
+          record('stop', 'needs the owner');
+          return finish('needs_owner', 'decision_needed', answer);
+        case 'need_value':
+          record('stop', 'a value was not supplied');
+          return finish('needs_input', 'value_not_supplied', answer);
+        default:
+          record('stop', 'no progress possible');
+          return finish('blocked', 'no_progress_possible', answer);
+      }
+    };
+
     /**
      * The site script: the one named by the caller, or the one a decision picks for this goal (none when no script of the
      * site fits). Each step goes through execute() and must find exactly one matching element and pass its check; a
@@ -926,9 +1458,19 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     let picking: Promise<SiteScript | null> | null = null;
     let pickAsked = !deps.scripts || Boolean(input.script);
 
+    let lineAwaited = opening === null;
     for (;;) {
       if (expired()) return finish('budget', 'time_limit');
       phase('reading');
+      if (!lineAwaited) {
+        lineAwaited = true;
+        try {
+          drive = await guard(() => opening as Promise<Drive>);
+        } catch (error) {
+          if (error instanceof Cancelled) throw error;
+          driveLost(error instanceof Error ? error.message : String(error));
+        }
+      }
       let snapMs: number;
       try {
         const taken = await timed(() => guard(() => deps.target.snapshot()));
@@ -974,6 +1516,11 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         canGoBack: navigated && acted > 0,
       });
       const decided = snapshot;
+      if (drive) {
+        const ended = await driveStep(drive, decided, offers, snapMs);
+        if (ended) return ended;
+        continue;
+      }
       // The extract starts beside the decision when this look is likely the last: the triage said the start page answers
       // the goal (first decision), or the previous decision expected the goal met after its plan.
       if (
@@ -1005,32 +1552,13 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       const capturing = speculation?.signature === signature(decided) ? speculation.captured : null;
       if (capturing) await guard(() => capturing);
       const images: DecideImage[] = [];
-      let shotMs: number | undefined;
-      if (vision) {
-        const marked = offers.flatMap((offer) =>
-          offer.element && !offer.element.offscreen ? [offer.element] : [],
-        );
-        try {
-          const taken = await timed(() =>
-            guard(() => deps.target.screenshot({ ...DECISION_SHOT, marks: unique(marked) })),
-          );
-          shotMs = taken.ms;
-          const shot = taken.value;
-          images.push({ url: `data:${shot.mimeType};base64,${shot.data}`, detail: 'auto' });
-          if (deps.keepStepShots) {
-            const label = `step-${String(acted + 1)}`;
-            // Saved beside the decision: the file write never delays the step.
-            saving.push(
-              deps.saveShot(shot, label).then((file) => {
-                artifacts.push({ kind: 'screenshot', label, path: file });
-              }),
-            );
-          }
-        } catch (error) {
-          if (error instanceof Cancelled) throw error;
-          // decide on the text alone when the page cannot be captured
-        }
-      }
+      const taken = await markedShot(offers);
+      const shotMs = taken?.ms;
+      if (taken)
+        images.push({
+          url: `data:${taken.value.mimeType};base64,${taken.value.data}`,
+          detail: 'auto',
+        });
       const criteria: Record<string, string> = {};
       for (const offer of offers) criteria[offer.action] = offer.description;
       const numbered: NumberedText | null = fields
@@ -1124,6 +1652,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       const ms = now() - began;
       decisions += 1;
       decisionMs += ms;
+      driver = 'decisions';
       if (picking) {
         const pending = picking;
         picking = null;
@@ -1215,7 +1744,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
       if (
         (checks.goalMet >= settings.goalMetThreshold &&
           (STILL_CHOICES.has(choice.choice) || weakPick)) ||
-        (choice.choice === 'done' && checks.goalMet >= 0.4)
+        (choice.choice === 'done' && checks.goalMet >= PICKED_DONE_GOAL_MET)
       ) {
         record('stop', 'goal met');
         return finishDone(answers, numbered);
@@ -1569,11 +2098,114 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     }
   }
 
+  /**
+   * The questions that end a task, in one request to the decision model on the page as it is: whether the goal is met,
+   * and whether the page bears out the result, its values and the fields it leaves empty. `met` is null when nobody
+   * could say.
+   */
+  async function askPage(
+    page: Snapshot,
+    full: string,
+    shot: Shot | null,
+    about: {
+      readonly goal?: true;
+      readonly result?: { readonly answer?: unknown; readonly data?: unknown };
+      /** Only the empty fields of the result. */
+      readonly emptyOnly?: true;
+    },
+  ): Promise<{ readonly met: boolean | null; readonly said: string }> {
+    const { goal, result } = about;
+    const empty =
+      result?.data === undefined
+        ? []
+        : emptyFields(input.want?.data, result.data).slice(0, MAX_EMPTY_ASKED);
+    const claimed = result && { answer: result.answer, data: result.data };
+    const claim =
+      hasValue(claimed) && !about.emptyOnly
+        ? maskValues(
+            JSON.stringify(claimed, (_key, value: unknown) =>
+              hasValue(value) ? value : undefined,
+            ),
+            values,
+          )
+        : undefined;
+    if (!goal && claim === undefined && !empty.length)
+      return { met: true, said: 'no field is empty' };
+    const began = now();
+    modelCalls += 1;
+    try {
+      const output = await guard(() =>
+        deps.decider.judge({
+          state: promptOf(
+            input.goal,
+            { ...page, text: full },
+            values,
+            history,
+            null,
+            'screen',
+            RESULT_TEXT,
+          ),
+          ...(shot
+            ? { images: [{ url: `data:${shot.mimeType};base64,${shot.data}`, detail: 'auto' }] }
+            : {}),
+          questions: {
+            ...(goal && {
+              goal_met: {
+                type: 'predicate',
+                instructions: deps.instructions?.goalMet ?? GOAL_MET_INSTRUCTIONS,
+              },
+            }),
+            ...(claim !== undefined && {
+              claim_shown: { type: 'predicate', instructions: CLAIM_INSTRUCTIONS + claim },
+            }),
+            ...Object.fromEntries(
+              empty.map((field, index) => [
+                `empty_${String(index + 1)}`,
+                { type: 'predicate' as const, instructions: emptyInstructions(field) },
+              ]),
+            ),
+          },
+        }),
+      );
+      const ms = now() - began;
+      decisions += 1;
+      decisionMs += ms;
+      inputTokens += output.usage?.input_tokens ?? 0;
+      const said: string[] = [];
+      let met = true;
+      if (goal) {
+        const goalMet = probability(output.answers['goal_met']);
+        met = goalMet >= (claim === undefined ? settings.goalMetThreshold : PICKED_DONE_GOAL_MET);
+        said.push(`goal_met ${goalMet.toFixed(2)}`);
+      }
+      if (claim !== undefined) {
+        const shown = probability(output.answers['claim_shown']);
+        met &&= shown >= SHOWN_THRESHOLD;
+        said.push(`claim_shown ${shown.toFixed(2)}`);
+      }
+      for (const [index, field] of empty.entries()) {
+        const shown = probability(output.answers[`empty_${String(index + 1)}`]);
+        met &&= shown < SHOWN_THRESHOLD;
+        said.push(`${field} is empty, on the page ${shown.toFixed(2)}`);
+      }
+      return { met, said: `${said.join(', ')} from the decision model in ${String(ms)} ms` };
+    } catch (error) {
+      if (error instanceof Cancelled) throw error;
+      return {
+        met: null,
+        said: `the decision model did not say whether ${goal ? 'the goal is met' : 'the page shows the result'} (${error instanceof DecideError ? error.code : 'ERROR'})`,
+      };
+    }
+  }
+
   async function finishDone(
     answers: Readonly<Record<string, DecideAnswer>>,
     numbered: NumberedText | null,
+    driven: EndRead & { readonly answer?: string } = {},
   ): Promise<TaskResult> {
-    const extra: { data?: unknown; text?: string } = {};
+    const extra: { data?: unknown; text?: string; answer?: string } = {
+      ...(driven.answer ? { answer: driven.answer } : {}),
+    };
     if (!input.want?.data && !input.want?.text) return finish('done', undefined, extra);
     // Data is returned only from the home site: a page that moved the tab elsewhere does not get to answer for it.
     if (leftHome(home, snapshot?.url ?? '', allowedSites))
@@ -1582,19 +2214,26 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         `the goal was met on ${clip(snapshot?.url ?? '', 80)}, which is not the task's site (${home ?? ''})`,
       );
     // Code reads the values the confirming decision pointed at; the extract answers only what it could not.
-    const read = fields && numbered ? readValues(answers, fields, numbered) : null;
+    const given = unmaskValues(driven.data, values);
+    const extracted = driven.extractMs !== undefined;
+    const drove =
+      given !== undefined && input.want.data && (extracted || fits(input.want.data, given));
+    const read = drove ? given : fields && numbered ? readValues(answers, fields, numbered) : null;
     if (read && input.want.data && !input.want.text) {
       pushTrace({
         step: acted + 1,
-        action: 'read values',
-        say: SAY.readValues,
-        rung: 0,
-        ms: 0,
+        ...(driven.extractMs === undefined
+          ? { action: 'read values', say: SAY.readValues, rung: 0, ms: 0 }
+          : { action: 'extract', say: SAY.extract, rung: 2, ms: driven.extractMs }),
         url: snapshot?.url ?? '',
         outcome: 'ok',
-        note: `read ${String(fields?.length ?? 0)} value(s) from the lines the decision pointed at`,
+        note: extracted
+          ? 'started beside the goal question'
+          : drove
+            ? 'the data came with finish and fits the schema'
+            : `read ${String(fields?.length ?? 0)} value(s) from the lines the decision pointed at`,
       });
-      return finish('done', undefined, { data: read });
+      return finish('done', undefined, { ...extra, data: read });
     }
     let text = '';
     try {
@@ -1626,6 +2265,13 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         output = await guard(() => extractNow(text));
         note = ready ? 'the early extract failed: asked again' : undefined;
       }
+      let held = await emptiesHold(output.choice, text);
+      if (held.met === false) {
+        modelCalls += 1;
+        output = await guard(() => extractNow(text));
+        note = `asked again: ${held.said}`;
+        held = await emptiesHold(output.choice, text);
+      }
       // The model read ⟨value name⟩ where the page showed a value; the caller gets the page's words back.
       extra.data = unmaskValues(output.choice, values);
       pushTrace({
@@ -1635,9 +2281,13 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         rung: 2,
         ms: now() - began,
         url: snapshot?.url ?? '',
-        outcome: 'ok',
-        ...(note ? { note } : {}),
+        outcome: held.met ? 'ok' : 'failed',
+        ...(held.met ? (note ? { note } : {}) : { note: `not confirmed: ${held.said}` }),
       });
+      if (!held.met) {
+        delete extra.data;
+        return await finish('low_confidence', 'done_not_confirmed', extra);
+      }
     } catch (error) {
       if (error instanceof Cancelled) throw error;
       pushTrace({
@@ -1814,6 +2464,15 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     };
   }
 
+  /** Whether the page is without the values an extract left empty; nothing is asked when it left none. */
+  async function emptiesHold(data: unknown, text: string): ReturnType<typeof askPage> {
+    if (!snapshot || !emptyFields(input.want?.data, data).length) return { met: true, said: '' };
+    const shot = vision
+      ? await guard(() => deps.target.screenshot(DECISION_SHOT).catch(() => null))
+      : null;
+    return await askPage(snapshot, text, shot, { result: { data }, emptyOnly: true });
+  }
+
   async function extractNow(text: string): ReturnType<Decider['extract']> {
     const images: DecideImage[] = [];
     if (vision) {
@@ -1931,6 +2590,7 @@ export function promptOf(
   history: readonly string[],
   previous?: { readonly url: string; readonly text: string } | null,
   order: 'screen' | 'reversed' = 'screen',
+  textMax = PROMPT_TEXT,
 ): string {
   const head = maskValues(
     `Goal: ${maskGoal(goal, values)}\nPage: ${snapshot.url} (${snapshot.title || 'no title'})\n` +
@@ -1951,7 +2611,7 @@ export function promptOf(
   const changed = previous ? pageChange(previous, snapshot) : null;
   const pageText = changed
     ? `Page text: the same page as the last decision. Its first lines (data):\n${maskValues(clip(snapshot.text, DIFF_HEAD), values)}\nWhat changed since the last decision, + new lines, - lines gone (data):\n${maskValues(changed, values)}\n`
-    : `Page text (data):\n${maskValues(clip(snapshot.text, PROMPT_TEXT), values)}\n`;
+    : `Page text (data):\n${maskValues(clip(snapshot.text, textMax), values)}\n`;
   const out = `${head}${typing}${pageText}Elements (data):\n`;
   // A field that now holds a supplied value says which one, by name: the model never sees the values, so without
   // this it cannot tell its own typing landed (live python.org run: "asyncio" in the box, then "need_value").
@@ -1962,10 +2622,12 @@ export function promptOf(
   };
   const lines: string[] = [];
   let length = out.length;
+  // Longer text takes nothing from the elements.
+  const max = PROMPT_MAX + Math.max(0, Math.min(snapshot.text.length, textMax) - PROMPT_TEXT);
   for (const element of snapshot.elements) {
     const extra = listensFor(element);
     const line = `[${element.ref}] ${element.role || element.tag} "${maskValues(clip(element.label, 80), values)}"${holds(element)}${extra ? ` (${extra})` : ''}${element.offscreen ? ' (offscreen)' : ''}\n`;
-    if (length + line.length > PROMPT_MAX) break;
+    if (length + line.length > max) break;
     length += line.length;
     lines.push(line);
   }

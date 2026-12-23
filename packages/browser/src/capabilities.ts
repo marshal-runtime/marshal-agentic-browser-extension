@@ -18,6 +18,7 @@ import type {
   RuntimeExecuteFn,
 } from './contracts.js';
 import { DecideError, hedgeStats, type Decider } from './engine/decider.js';
+import { createHostDriver, type Driver } from './engine/driver.js';
 import { describeElement } from './engine/offers.js';
 import { LiveTools, type Kind as LiveKind, type LiveTaskInput } from './live/live.js';
 import { markTextScript, type MarkTextResult } from './page/mark-text.js';
@@ -58,6 +59,8 @@ export interface BrowserConfiguration
     SpeedConfiguration,
     HandsConfiguration {
   readonly artifactDir?: string;
+  /** Who chooses browser.task's steps: Gemini Live through @marshal/live (default), or the decision model. */
+  readonly driver?: 'live' | 'decisions';
   /** Where site scripts are kept (default: MARSHAL_BROWSER_SCRIPTS_DIR, else ~/.marshal/browser/scripts). */
   readonly scriptsDir?: string;
   /** The model that writes the pointer instruction when the host's default schema model refuses. */
@@ -118,7 +121,7 @@ export class BrowserService {
     private readonly configuration: BrowserConfiguration = {},
     private readonly bridgeFor?: (context?: InvocationContext) => BridgeClient,
     appDeps: Partial<AppServiceDeps> = {},
-    execute?: RuntimeExecuteFn,
+    private readonly execute?: RuntimeExecuteFn,
   ) {
     this.scripts = new ScriptStore(configuration.scriptsDir);
     this.launcher = new ChromeLauncher(configuration);
@@ -229,6 +232,12 @@ export class BrowserService {
     );
   }
 
+  private driverFor(context?: InvocationContext): Driver | undefined {
+    return this.execute && this.configuration.driver !== 'decisions'
+      ? createHostDriver(this.execute, context)
+      : undefined;
+  }
+
   async invoke(
     name: string,
     input: unknown,
@@ -252,7 +261,7 @@ export class BrowserService {
         name !== 'browser.live.tool' &&
         name !== 'browser.live.tools'
       )
-        return { output: await this.invokeApp(name, args, decider) };
+        return { output: await this.invokeApp(name, args, decider, this.driverFor(context)) };
       switch (name) {
         case 'browser.status':
           return { output: await this.status(decider, bridge) };
@@ -289,7 +298,7 @@ export class BrowserService {
         case 'browser.session.close':
           return { output: await this.close(args, bridge) };
         case 'browser.task':
-          return { output: await this.task(args, decider, bridge) };
+          return { output: await this.task(args, decider, bridge, this.driverFor(context)) };
         case 'browser.ask':
           return { output: await this.ask(args, decider, bridge) };
         case 'browser.session.wait':
@@ -328,6 +337,7 @@ export class BrowserService {
     name: string,
     args: Record<string, unknown>,
     decider: Decider,
+    driver?: Driver,
   ): Promise<Record<string, unknown>> {
     switch (name) {
       case 'browser.session.open':
@@ -358,7 +368,7 @@ export class BrowserService {
         const goal = args['goal'];
         if (typeof goal !== 'string' || goal.trim().length < 3)
           throw new Error('BROWSER_BAD_INPUT: goal is required');
-        return this.apps.task(args, decider, goal.trim());
+        return this.apps.task(args, decider, goal.trim(), undefined, driver);
       }
       case 'browser.ask': {
         const questions = args['questions'];
@@ -395,11 +405,16 @@ export class BrowserService {
       const goal = input.goal.trim();
       if (goal.length < 3) return { error: 'goal is required' };
       const entry = this.lifecycle.tasks.start(goal, (task) =>
-        this.apps.task(args, decider, goal, task.controller.signal),
+        this.apps.task(args, decider, goal, task.controller.signal, this.driverFor(context)),
       );
       return { taskId: entry.id };
     }
-    const started = await this.task(args, decider, this.bridgeFor?.(context));
+    const started = await this.task(
+      args,
+      decider,
+      this.bridgeFor?.(context),
+      this.driverFor(context),
+    );
     return typeof started['taskId'] === 'string'
       ? { taskId: started['taskId'] }
       : {
@@ -608,6 +623,7 @@ export class BrowserService {
     args: Record<string, unknown>,
     decider: Decider,
     bridge?: BridgeClient,
+    driver?: Driver,
   ): Promise<Record<string, unknown>> {
     const scriptName =
       typeof args['script'] === 'string' && args['script'] ? args['script'] : undefined;
@@ -635,8 +651,9 @@ export class BrowserService {
     }
     const existing = typeof args['sessionId'] === 'string' ? this.session(args, bridge) : null;
     // No browser opens for a task that cannot decide anything. The probe sees a missing or refused capability, not a
-    // missing key (marshal-sdk reads the key only when it sends a request).
-    const unavailable = await decideUnavailable(decider);
+    // missing key (marshal-sdk reads the key only when it sends a request). With a driver the decision model is only
+    // what the task falls back to.
+    const unavailable = driver ? null : await decideUnavailable(decider);
     if (unavailable) return unavailable;
     const want = (args['want'] ?? {}) as TaskInput['want'];
     if (want?.video) {
@@ -651,7 +668,7 @@ export class BrowserService {
         };
     }
     const entry = this.lifecycle.tasks.start(goal.trim(), (task) =>
-      this.runTracked(task, args, decider, bridge, on, existing, want),
+      this.runTracked(task, args, decider, bridge, on, existing, want, driver),
     );
     if (args['wait'] === false)
       return { ok: true, taskId: entry.id, state: 'running', status: 'running' };
@@ -667,6 +684,7 @@ export class BrowserService {
     on: 'auto' | 'managed' | 'user',
     existing: Session | null,
     want: TaskInput['want'],
+    driver: Driver | undefined,
   ): Promise<Record<string, unknown>> {
     const taskId = task.id;
     const signal = task.controller.signal;
@@ -710,7 +728,7 @@ export class BrowserService {
                 return Promise.resolve(args['needsLogin']);
               triaged.request = triageGoal(decider, goal.trim(), startUrl, {
                 needsLogin: true,
-                startPage: wantsData,
+                startPage: wantsData && !driver,
               });
               return triaged.request.then((answer) => answer.needsLogin);
             },
@@ -776,6 +794,7 @@ export class BrowserService {
         {
           target: tab,
           decider,
+          ...(driver ? { driver } : {}),
           ...(this.configuration.pointerOffer === true &&
           pointerCapable(tab) &&
           this.hands.status().available

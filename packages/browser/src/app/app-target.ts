@@ -400,7 +400,8 @@ export class AppTarget implements Target {
 
   async screenshot(options: ScreenshotOptions = {}): Promise<Shot> {
     const marks = (options.marks ?? []).flatMap((element) => {
-      const entry = this.entries.get(element.ref);
+      // By node: the ref is only the text drawn on the box, and a drive (engine/driver.ts) has its own.
+      const entry = [...this.entries.values()].find((held) => held.element.node === element.node);
       if (!entry) return [];
       const [x, y, w, h] = entry.frame;
       // A menu command has no place on screen (its menu is closed): nothing to mark.
