@@ -129,6 +129,15 @@ when no decision model answers: `answer` is then only what Gemini said. Each fie
 name in the same request: when the page shows its value, `finish` is refused; a rightly empty field passes. Data that
 does not fit the schema is extracted from the page beside the question.
 
+These checks, and the extract, also get what the earlier pages of the task showed Gemini (`src/engine/shown.ts`), under a
+heading of their own: a fact counts on the page that showed it, a state only on the page as it is now. Each address keeps
+its latest view, plus the part of every view before it that later changed. All of them share 20,000 characters, short
+views whole and long ones cut, at most the 40 newest; the state and the trace say what was left out. What the very page
+the task ends on no longer shows (a calculator since cleared, a list since filtered) is left out at first. When the end is
+refused without it, one more request includes it, and it counts only when the goal does not ask for what the page shows
+at the end (`asks for the end` in the trace). Only page text is kept: not the pictures, nor names that are only in the
+element list.
+
 Gemini often says its end in words instead of calling `finish`. The first such turn is put to `goal_met` too (0.75), with
 the answer and `want.data` extracted from the page beside it. When the goal is met, what the extract returned is held
 against the page with the same two checks (values and empty fields), one more request, and the task ends there. When the

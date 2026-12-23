@@ -550,6 +550,52 @@ describe('finish with done true', () => {
   });
 });
 
+describe('an end on what earlier pages showed', () => {
+  /** Unlike the plain fake, its full text is the text of the page it is on. */
+  const reading = (...pages: readonly (readonly [url: string, text: string])[]): FakeTarget => {
+    const all = pages.map(([url, text]) => page(url, [el('e1')], text));
+    const target = new FakeTarget(all);
+    target.fullText = () =>
+      Promise.resolve(all[Math.min(target.snapshots, all.length) - 1]?.text ?? '');
+    return target;
+  };
+  const click = (at: number): readonly Call[] => [['click', { ref: `p${String(at)}e1` }]];
+  const goal = 'give the price of both books';
+  const EARLIER = 'Earlier pages of this task';
+
+  it('gets them apart from the page as it is now, the extract too', async () => {
+    const decider = new FakeDecider([{ choice: 'done', goalMet: 0.95 }], undefined, {
+      answer: '5 and 7.',
+    });
+    const target = reading([URL, 'first costs 5'], [`${URL}/2`, 'second costs 7']);
+    const result = await run(target, new FakeDrive([click(1), 'They']), { goal }, { decider });
+    expect(result).toMatchObject({ status: 'done', answer: '5 and 7.' });
+    const [now, earlier] = String(decider.judged[0]?.state).split(EARLIER);
+    expect(now).toContain('second costs 7');
+    expect(now).not.toContain('first costs 5');
+    expect(earlier).toContain('first costs 5');
+    expect(earlier).not.toContain('second costs 7');
+    expect(decider.judged[0]?.questions['goal_met']?.instructions).toContain('earlier page');
+    expect(String(decider.held[0]?.state)).toContain('first costs 5');
+    expect(String(decider.extracted[0]?.context)).toContain('first costs 5');
+  });
+
+  it.each([
+    ['is taken when the goal had it read before the change', 0.1, 'done'],
+    ['is refused when the goal asks for what is shown at the end', 0.95, 'low_confidence'],
+  ])('what the page itself no longer shows %s', async (_name, atTheEnd, status) => {
+    const no = { choice: 'done', goalMet: 0 };
+    const yes = { choice: 'done', goalMet: 0.95, atTheEnd };
+    const decider = new FakeDecider([no, yes, no, yes, no, yes]);
+    const said = finish({ answer: '97.25' });
+    const drive = new FakeDrive([click(1), [said], [said], [said]]);
+    const result = await run(reading([URL, '97.25'], [URL, '0']), drive, { goal }, { decider });
+    expect(result.status).toBe(status);
+    expect(String(decider.judged[0]?.state)).not.toContain(EARLIER);
+    expect(String(decider.judged[1]?.state)).toContain('no longer shown there');
+  });
+});
+
 describe('when Gemini cannot drive', () => {
   const decided = (): FakeDecider =>
     new FakeDecider([{ choice: 'click e1' }, { choice: 'done', goalMet: 0.95 }]);
