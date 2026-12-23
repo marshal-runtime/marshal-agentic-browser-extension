@@ -93,10 +93,10 @@ function run(
 }
 
 describe('a task Gemini Live drives', () => {
-  it('sends the goal and the page, then the page as each result, and asks the decision model nothing', async () => {
+  it('sends the goal and the page, then the page as each result, and asks the decision model only about the end', async () => {
     const target = new FakeTarget([page(URL, [el('e1')]), page(`${URL}/1`, [el('e2')])]);
     const drive = new FakeDrive([[['click', { ref: 'p1e1' }]], [finish({ data: { price: 42 } })]]);
-    const decider = new FakeDecider([{ choice: 'done' }]);
+    const decider = new FakeDecider([{ choice: 'done', goalMet: 0.95 }]);
     const result = await run(
       target,
       drive,
@@ -104,8 +104,9 @@ describe('a task Gemini Live drives', () => {
       { decider },
     );
     expect(result).toMatchObject({ status: 'done', data: { price: 42 }, answer: 'It is done.' });
-    expect(result.stats).toMatchObject({ driver: 'gemini-4-live', steps: 1, decisions: 2 });
-    expect([decider.judged, decider.triaged, decider.extracted]).toEqual([[], [], []]);
+    expect(result.stats).toMatchObject({ driver: 'gemini-4-live', steps: 1, decisions: 3 });
+    expect(decider.judged.map(({ questions }) => Object.keys(questions))).toEqual([['goal_met']]);
+    expect([decider.triaged, decider.extracted]).toEqual([[], []]);
     expect(drive.sent[0]?.text).toContain('Goal: get the price');
     expect(drive.sent[0]?.picture).toBe('AAAA');
     expect(drive.sent[1]?.results).toHaveLength(1);
@@ -127,7 +128,7 @@ describe('a task Gemini Live drives', () => {
   });
 
   it('extracts the data when what came with finish does not fit the schema', async () => {
-    const decider = new FakeDecider([{ choice: 'done' }]);
+    const decider = new FakeDecider([{ choice: 'done', goalMet: 0.95 }]);
     const drive = new FakeDrive([[finish({ data: { price: 'forty-two' } })]]);
     const result = await run(
       new FakeTarget([page(URL, [el('e1')])]),
@@ -392,7 +393,10 @@ describe('a turn that ends in words', () => {
   });
 
   it('goes on when the goal is not met, asked about once in a row', async () => {
-    const decider = said(0.1);
+    const decider = new FakeDecider([
+      { choice: 'done', goalMet: 0.1 },
+      { choice: 'done', goalMet: 0.95 },
+    ]);
     const target = shop();
     const drive = new FakeDrive([
       'I will',
@@ -403,12 +407,16 @@ describe('a turn that ends in words', () => {
     const result = await run(target, drive, { goal: 'press it' }, { decider });
     expect(result).toMatchObject({ status: 'done', answer: 'Pressed.' });
     expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);
-    expect(decider.judged).toHaveLength(1);
+    expect(decider.judged).toHaveLength(2);
     expect(result.stats.unusedCalls).toBe(1);
   });
 
   it('goes on when the decision model does not answer', async () => {
-    const decider = new FakeDecider([], new Error('no model'));
+    const decider = said(0.9);
+    const judge = decider.judge.bind(decider);
+    let asked = 0;
+    decider.judge = (input) =>
+      (asked += 1) === 1 ? Promise.reject(new Error('no model')) : judge(input);
     const drive = new FakeDrive(['It is', [finish()]]);
     const result = await run(shop(), drive, { goal: 'press it' }, { decider });
     expect(result).toMatchObject({ status: 'done', answer: 'It is done.' });
@@ -433,6 +441,63 @@ describe('a turn that ends in words', () => {
     const result = await run(target, drive, WANTED, { decider: said(0.9) });
     expect(result.status).toBe('needs_owner');
     expect([result.data, result.answer]).toEqual([undefined, undefined]);
+  });
+});
+
+describe('finish with done true', () => {
+  const sum = (display: string): FakeTarget => new FakeTarget([page(URL, [el('e1')], display)]);
+  const said = finish({ answer: 'The display shows 97.25.' });
+  const goal = 'add 49.43 and 47.82, and give the result the display shows';
+
+  it('is refused while the page does not show the answer, also a right one, and taken once it does', async () => {
+    const decider = new FakeDecider([
+      { choice: 'done', goalMet: 0 },
+      { choice: 'done', goalMet: 0.95 },
+    ]);
+    const target = sum('0');
+    const drive = new FakeDrive([[said], [['click', { ref: 'p2e1' }]], [said]]);
+    const result = await run(target, drive, { goal }, { decider });
+    expect(result).toMatchObject({ status: 'done', answer: 'The display shows 97.25.' });
+    expect(target.actions).toEqual([{ kind: 'click', ref: 'e1' }]);
+    const refused = drive.sent[1]?.results?.[0]?.result;
+    expect(refused).toMatchObject({ ok: false });
+    expect(String(refused?.['page'])).toContain('p2e1 ');
+    expect(result.trace.map(({ note }) => note ?? '').join()).toContain(
+      'not the end: goal_met 0.00',
+    );
+  });
+
+  it('is asked about with its answer and its data as a claim, the values masked', async () => {
+    const decider = new FakeDecider([{ choice: 'done', goalMet: 0.95 }]);
+    const drive = new FakeDrive([[finish({ answer: 'Ann Lee pays 42.', data: { price: 42 } })]]);
+    await run(
+      sum('42'),
+      drive,
+      { goal, want: { data: PRICE }, values: { name: 'Ann Lee' } },
+      { decider },
+    );
+    const asked = decider.judged[0]?.questions['goal_met']?.instructions ?? '';
+    expect(asked).toContain('{"answer":"⟨value name⟩ pays 42.","data":{"price":42}}');
+  });
+
+  it('refused again and again ends the task unconfirmed, whatever was done in between', async () => {
+    const decider = new FakeDecider([{ choice: 'done', goalMet: 0.1 }]);
+    const click: Call = ['click', { ref: 'p2e1' }];
+    const drive = new FakeDrive([[said], [click], [said], [said]]);
+    const result = await run(sum('0'), drive, { goal }, { decider });
+    expect(result).toMatchObject({ status: 'low_confidence', reason: 'done_not_confirmed' });
+    expect(decider.judged).toHaveLength(3);
+  });
+
+  it('says it is not confirmed when no decision model answers', async () => {
+    const decider = new FakeDecider([], new Error('no model'));
+    const result = await run(sum('97.25'), new FakeDrive([[said]]), { goal }, { decider });
+    expect(result).toMatchObject({
+      status: 'low_confidence',
+      reason: 'done_not_confirmed',
+      answer: 'The display shows 97.25.',
+    });
+    expect(result.trace.at(-1)?.note).toContain('not confirmed');
   });
 });
 

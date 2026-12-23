@@ -358,6 +358,9 @@ const SCRIPT_MIN_CONFIDENCE = 0.75;
 
 const GOAL_MET_INSTRUCTIONS =
   'Does the page as it is now visibly satisfy the WHOLE goal (the information the goal asks for is on screen, or the state it asks for is reached)?';
+/** Added to it when a drive ends the task: it can know an answer (a sum, a date) that the page does not show. */
+const CLAIM_INSTRUCTIONS =
+  'And does the page itself show what this claimed result says? The claim is not evidence, even when it is right: ';
 const NEEDS_OWNER_INSTRUCTIONS =
   'Is the next step one only the person should take: picking an account, signing in, granting or connecting access, accepting terms, paying, or sending something to someone, when the goal does not ask for exactly that?';
 const PAGE_READY_INSTRUCTIONS =
@@ -385,6 +388,8 @@ const MAX_STALE_IN_ROW = 4;
 const DRIVE_WAIT_MS = 20_000;
 /** Turns in a row a drive may end in words, each answered with a reminder, before the decision model takes over. */
 const MAX_WORDS_IN_ROW = 2;
+/** Ends of a drive the page did not bear out, in one task: the next one ends it unconfirmed. */
+const MAX_REFUSED_ENDS = 2;
 const STOP_CHOICES: ReadonlySet<string> = new Set(['done', 'blocked', 'need_value', 'ask_owner']);
 /** Picks that leave the page's state as it is: with a high goal_met they end the task rather than run. */
 const STILL_CHOICES: ReadonlySet<string> = new Set(['done', 'wait', 'scroll_down', 'scroll_up']);
@@ -898,6 +903,7 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
     let wordsInRow = 0;
     /** Gemini at times asks for the very value it was given: the first time it is told which ones it has. */
     let toldOfValues = false;
+    let refusedEnds = 0;
     let pagesShown = 0;
     /**
      * Every element the drive was shown, by the ref it was shown with. The ref names its page (p3e12), because a call may
@@ -1125,7 +1131,14 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
             offer.kind === 'need_value' && !toldOfValues
               ? [...new Set(offers.flatMap(({ valueName }) => valueName ?? []))]
               : [];
-          if (!garbled(call) && !unused.length) return endDriven(offer, call, record);
+          if (!garbled(call) && !unused.length) {
+            if (offer.kind !== 'done') return endDriven(offer, call, record);
+            const ended = await finishDriven(call, page, full, shot?.value ?? null, record);
+            if (typeof ended !== 'string') return ended;
+            halt = ended;
+            answer(call, { ok: false, error: `not the end: ${halt}` });
+            continue;
+          }
           toldOfValues ||= unused.length > 0;
           halt = unused.length
             ? `supplied and can be typed on this page, by name: ${unused.join(', ')}. When none of them is for it, call need_value again`
@@ -1168,18 +1181,10 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         ? { answer: String(unmaskValues(said, values)) }
         : {};
 
-    /**
-     * A drive that stops calling and talks mostly means it is done, and asking it for `finish` costs seconds: one
-     * question to the decision model says whether the goal is met, with the answer and the data read beside it. Null: it
-     * is not met, or nobody could say, and the drive is asked to go on.
-     */
-    const confirmEnd = async (
-      page: Snapshot,
-      full: string,
-      shot: Shot | null,
-      record: Recorder,
-    ): Promise<TaskResult | null> => {
-      const reading = speculate(
+    /** The answer and the data read off the page while the goal question is asked. */
+    const readBeside = (page: Snapshot): Speculation => {
+      modelCalls += 1;
+      return speculate(
         {
           target: deps.target,
           decider: deps.decider,
@@ -1192,14 +1197,21 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
         page,
         signature(page),
       );
-      const goOn = (note: string): null => {
-        unusedCalls += 1;
-        record('ok', note);
-        return null;
-      };
-      modelCalls += 2;
+    };
+
+    /**
+     * The goal question to the decision model, on the page the drive ended on. `met` is null when nobody could say.
+     * `claim` is the result the drive hands over: the page has to show that too.
+     */
+    const askGoalMet = async (
+      page: Snapshot,
+      full: string,
+      shot: Shot | null,
+      claim = '',
+    ): Promise<{ readonly met: boolean | null; readonly said: string }> => {
+      const question = deps.instructions?.goalMet ?? GOAL_MET_INSTRUCTIONS;
       const began = now();
-      let goalMet: number;
+      modelCalls += 1;
       try {
         const output = await guard(() =>
           deps.decider.judge({
@@ -1218,47 +1230,120 @@ export async function runTask(deps: EngineDeps, input: TaskInput): Promise<TaskR
             questions: {
               goal_met: {
                 type: 'predicate',
-                instructions: deps.instructions?.goalMet ?? GOAL_MET_INSTRUCTIONS,
+                instructions: claim ? `${question} ${CLAIM_INSTRUCTIONS}${claim}` : question,
               },
             },
           }),
         );
+        const ms = now() - began;
+        decisions += 1;
+        decisionMs += ms;
         inputTokens += output.usage?.input_tokens ?? 0;
-        goalMet = probability(output.answers['goal_met']);
+        const goalMet = probability(output.answers['goal_met']);
+        return {
+          met: goalMet >= settings.goalMetThreshold,
+          said: `goal_met ${goalMet.toFixed(2)} from the decision model in ${String(ms)} ms`,
+        };
       } catch (error) {
         if (error instanceof Cancelled) throw error;
-        return goOn(
-          `the decision model did not say whether the goal is met (${error instanceof DecideError ? error.code : 'ERROR'})`,
-        );
+        return {
+          met: null,
+          said: `the decision model did not say whether the goal is met (${error instanceof DecideError ? error.code : 'ERROR'})`,
+        };
       }
-      const ms = now() - began;
-      decisions += 1;
-      decisionMs += ms;
-      const said = `goal_met ${goalMet.toFixed(2)} from the decision model in ${String(ms)} ms`;
-      if (goalMet < settings.goalMetThreshold) return goOn(`not the end: ${said}`);
-      if (deps.target.changedSince?.(page)) return goOn(`${said}, but the page moved on`);
-      record('stop', `goal met: ${said}`);
+    };
+
+    const endOf = async (
+      reading: Speculation,
+    ): Promise<{
+      readonly answer?: unknown;
+      readonly data?: unknown;
+      readonly extractMs: number;
+    }> => {
       phase('extracting');
-      const waited = now();
+      const began = now();
       const end = await guard(() =>
         reading.result.then(
           ({ choice }) => choice as { answer?: unknown; data?: unknown } | null,
           () => null,
         ),
       );
-      return finishDone({}, null, {
-        ...answerOf(end?.answer),
-        data: end?.data,
-        extractMs: now() - waited,
-      });
+      return { ...end, extractMs: now() - began };
+    };
+
+    /**
+     * A drive that stops calling and talks mostly means it is done, and asking it for `finish` costs seconds: the goal
+     * question says whether it is, with the answer and the data read beside it. Null: it is not met, or nobody could
+     * say, and the drive is asked to go on.
+     */
+    const confirmEnd = async (
+      page: Snapshot,
+      full: string,
+      shot: Shot | null,
+      record: Recorder,
+    ): Promise<TaskResult | null> => {
+      const reading = readBeside(page);
+      const { met, said } = await askGoalMet(page, full, shot);
+      const moved = deps.target.changedSince?.(page) === true;
+      if (!met || moved) {
+        unusedCalls += 1;
+        record(
+          'ok',
+          `${met === false ? 'not the end: ' : ''}${said}${moved ? ', and the page moved on' : ''}`,
+        );
+        return null;
+      }
+      record('stop', `goal met: ${said}`);
+      const { answer, ...end } = await endOf(reading);
+      return finishDone({}, null, { ...answerOf(answer), ...end });
+    };
+
+    /**
+     * `finish` with done true: taken only when the page bears out the goal and the result handed over. Otherwise why it
+     * is not the end, for the drive to go on from; repeated, or with nobody to ask, the task ends unconfirmed.
+     */
+    const finishDriven = async (
+      call: DriveCall,
+      page: Snapshot,
+      full: string,
+      shot: Shot | null,
+      record: Recorder,
+    ): Promise<TaskResult | string> => {
+      const wanted = input.want?.data;
+      const fitting =
+        wanted && fits(wanted, unmaskValues(call.args['data'], values))
+          ? call.args['data']
+          : undefined;
+      const reading = wanted && fitting === undefined ? readBeside(page) : null;
+      const said = answerOf(call.args['answer']);
+      const claim = maskValues(
+        JSON.stringify({ answer: call.args['answer'] || undefined, data: fitting }),
+        values,
+      );
+      const asked = await askGoalMet(page, full, shot, claim);
+      if (asked.met && !deps.target.changedSince?.(page)) {
+        record('stop', `goal met: ${asked.said}`);
+        return finishDone({}, null, {
+          data: fitting,
+          ...(reading ? await endOf(reading) : {}),
+          answer: said.answer,
+        });
+      }
+      if (reading) unusedCalls += 1;
+      refusedEnds += 1;
+      if (asked.met === null || refusedEnds > MAX_REFUSED_ENDS) {
+        record('stop', `the end is not confirmed: ${asked.said}`);
+        return finish('low_confidence', 'done_not_confirmed', said);
+      }
+      record('failed', `not the end: ${asked.said}`);
+      return asked.met
+        ? 'the page moved on while you were choosing'
+        : 'the page as it is now does not show that the whole goal is met, with everything your answer says';
     };
 
     const endDriven = (offer: Offer, call: DriveCall, record: Recorder): Promise<TaskResult> => {
       const answer = answerOf(call.args['answer'] ?? call.args['why'] ?? call.args['what']);
       switch (offer.kind) {
-        case 'done':
-          record('stop', 'goal met');
-          return finishDone({}, null, { ...answer, data: call.args['data'] });
         case 'ask_owner':
           record('stop', 'needs the owner');
           return finish('needs_owner', 'decision_needed', answer);
