@@ -1,7 +1,8 @@
 /**
  * One tab of a Chrome this extension started (`managed` backend), driven with CDP over the launcher's pipe. Input is
  * real (Input.dispatchMouseEvent / insertText / dispatchKeyEvent), so the page sees trusted events. Nothing here
- * intercepts requests (no Fetch domain, no request interception): a `visitor` tab only ever observes.
+ * intercepts requests (no Fetch domain, no request interception): a `visitor` tab only ever observes. The one exception
+ * is a proxy that needs a login (proxy-login.ts): there every request passes through us, unchanged.
  *
  * Step-by-step extras for browser.session.*: JavaScript dialogs are tracked (an action that opens one returns it, and
  * every page read refuses with BROWSER_DIALOG_OPEN until it is answered, instead of hanging); console and network
@@ -11,6 +12,7 @@
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { DEAD_PROXY, sleep, type ChromeLauncher, type ChromeProcess } from './launcher.js';
+import { askForLogins } from './proxy-login.js';
 import type { CdpConnection } from './cdp.js';
 import { ScreencastHub } from './screencast.js';
 import { SNAPSHOT_SCRIPT } from '../page/snapshot-script.js';
@@ -693,6 +695,8 @@ export class ManagedTab implements Target {
     await cdp.send('Page.enable', {}, sessionId);
     // Request events tell settling which requests an action started (nothing is intercepted or kept beyond ids).
     await cdp.send('Network.enable', {}, sessionId);
+    // Not for `offline`: its dead proxy is no one to log in to.
+    if (process.proxyLogin && profile !== 'offline') await askForLogins(cdp, sessionId);
     const tree = await cdp.send('Page.getFrameTree', {}, sessionId);
     const frameId = String((tree['frameTree'] as { frame: { id: string } }).frame.id);
     if (!process.headed) {

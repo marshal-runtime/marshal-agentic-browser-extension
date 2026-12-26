@@ -25,6 +25,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { CdpConnection } from './cdp.js';
+import { answerProxy, proxyAuthorityArgs, proxyLogins } from './proxy-login.js';
 import type { ManagedProfile } from '../target.js';
 
 export interface LauncherOptions {
@@ -269,6 +270,8 @@ export interface ChromeProcess {
   readonly userAgent: string;
   readonly version: string;
   readonly headed: boolean;
+  /** Whether the environment names a proxy that needs a login (proxy-login.ts). */
+  readonly proxyLogin: boolean;
   close(): Promise<void>;
 }
 
@@ -334,13 +337,18 @@ export class ChromeLauncher {
       await writeEphemeralPreferences(userDataDir);
     }
     installExitHook();
-    const args = chromeArgs(
-      kind,
-      userDataDir,
-      headed,
-      this.options.platform,
-      this.options.uid ?? process.getuid?.(),
-    );
+    const env = this.options.env ?? process.env;
+    const logins = proxyLogins(env);
+    const args = [
+      ...proxyAuthorityArgs(env),
+      ...chromeArgs(
+        kind,
+        userDataDir,
+        headed,
+        this.options.platform,
+        this.options.uid ?? process.getuid?.(),
+      ),
+    ];
     const child = spawn(found.path, args, { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
     LIVE_CHILDREN.add(child);
     let stderr = '';
@@ -355,6 +363,7 @@ export class ChromeLauncher {
       });
     });
     const connection = new CdpConnection(child.stdio[3] as Writable, child.stdio[4] as Readable);
+    if (logins.length > 0) answerProxy(connection, logins);
     const close = async (): Promise<void> => {
       await shutdown(child, connection, exited);
       if (temporary) {
@@ -373,6 +382,7 @@ export class ChromeLauncher {
         kind,
         connection,
         headed,
+        proxyLogin: logins.length > 0,
         userAgent: typeof version['userAgent'] === 'string' ? version['userAgent'] : '',
         version: typeof version['product'] === 'string' ? version['product'] : '',
         close,

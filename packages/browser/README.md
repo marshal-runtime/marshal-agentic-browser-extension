@@ -273,7 +273,8 @@ Chrome. At most two processes start, on first use:
   the login keychain ("Chrome Safe Storage"), not the mock keychain's fixed key; logins saved by an earlier version
   (mock key) cannot be read after this change, so the agent signs in again once. Linux keeps the basic store.
 - `visitor` (the default) and `offline`: one throwaway, headless process. Each session gets its own fresh browser
-  context (no cookies, no storage). `visitor` never intercepts a request (no Fetch domain, zygstinct rule SB21).
+  context (no cookies, no storage). `visitor` never intercepts a request (no Fetch domain, zygstinct rule SB21),
+  except behind a proxy that needs a login (see Configuration).
   `offline` sends every request, loopback included, to a dead proxy, so only `data:` and pages already in memory
   render. Its profile sets `webrtc.ip_handling_policy` to `disable_non_proxied_udp`, so a page cannot reach a STUN
   server from `offline` or learn the machine's public address from `visitor`; component updates and background
@@ -393,6 +394,13 @@ own Chrome). Marshal's permission is per capability, so the input does not chang
 Without `chromePath`, Chrome comes from `MARSHAL_BROWSER_CHROME`, then `MARSHAL_SDK_CHROME` (the Chrome a marshal-sdk host
 found), then the usual install paths. On Linux, Chrome gets `--disable-dev-shm-usage` (containers give /dev/shm 64 MB),
 and `--no-sandbox` only when the process runs as root (Chrome refuses to start as root otherwise).
+
+A proxy that needs a login works on Linux, where Chrome takes the proxy from the environment: with
+`HTTPS_PROXY=http://user:password@host:port` (or `HTTP_PROXY`), the extension answers the proxy when it asks. Only that
+proxy gets the login, never a website that asks for a password, and it isn't on a command line, in a page or in a log.
+Chrome asks only about requests it shows the extension, so `agent` and `visitor` tabs then pass each request through
+CDP Fetch, unchanged. If the proxy opens HTTPS with certificates of its own, `MARSHAL_BROWSER_PROXY_CA` names a PEM file
+with its authority, and Chrome trusts that one too. Without a login in the environment nothing changes.
 
 ## Build and test
 
